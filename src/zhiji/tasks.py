@@ -18,9 +18,10 @@ import queue
 import threading
 from collections import deque
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from zhiji.errors import GenerationCancelledError, TaskTransitionError
 from zhiji.models import TaskStatus
@@ -182,6 +183,12 @@ class TaskWorker:
 
         return decorator
 
+    def wake(self) -> None:
+        """唤醒后台轮询线程（幂等）：提交或人工重跑后可调用。"""
+
+        self._wakeup.set()
+
+
     def submit(
         self,
         *,
@@ -191,21 +198,36 @@ class TaskWorker:
         priority: int = 0,
         task_id: str | None = None,
         user_id: str | None = None,
+        scheduled_at: datetime | None = None,
+        parent_id: str | None = None,
+        dedupe_key: str | None = None,
     ) -> str:
         """创建任务并唤醒 worker，立即返回 task id。
 
         允许调用方预先指定 ``task_id``（例如先订阅事件总线再提交），
         未指定时由仓储层生成 UUID。
+
+        ``scheduled_at`` 让任务到期才被认领（提醒、批量任务、异步文档任务共用）。
+        ``dedupe_key`` 是幂等键：同一个键已有任务时直接返回它的 id，不重复入队，
+        用于跨工作区重复触发（视频产物转笔记、笔记入库）的去重。
         """
 
         with self._lock, self.database.session_scope() as session:
-            new_id = TaskRepository(session).create(
+            repo = TaskRepository(session)
+            if dedupe_key is not None:
+                existing = repo.find_by_dedupe_key(dedupe_key)
+                if existing is not None:
+                    return existing.id
+            new_id = repo.create(
                 task_type=task_type,
                 platform=platform,
                 payload=payload,
                 priority=priority,
                 task_id=task_id,
                 user_id=user_id,
+                scheduled_at=scheduled_at,
+                parent_id=parent_id,
+                dedupe_key=dedupe_key,
             ).id
         self._wakeup.set()
         return new_id
@@ -265,12 +287,20 @@ class TaskWorker:
             self._wakeup.clear()
 
     def _claim_next(self) -> TaskRow | None:
-        """按优先级取一个 PENDING 任务并抢占为 RUNNING。"""
+        """按优先级取一个到期的 PENDING 任务并抢占为 RUNNING。
 
+        ``scheduled_at`` 为空的立即可执行；有值的必须已到期，未到期的任务
+        留在队列里等下一轮轮询，这样提醒与批量任务能和即时任务共用一张表。
+        """
+
+        now = datetime.now(UTC)
         with self._lock, self.database.session_scope() as session:
             stmt = (
                 select(TaskRow)
-                .where(TaskRow.status == TaskStatus.PENDING.value)
+                .where(
+                    TaskRow.status == TaskStatus.PENDING.value,
+                    or_(TaskRow.scheduled_at.is_(None), TaskRow.scheduled_at <= now),
+                )
                 .order_by(TaskRow.priority.desc(), TaskRow.created_at, TaskRow.id)
                 .limit(1)
             )

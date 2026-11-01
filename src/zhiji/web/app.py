@@ -58,6 +58,7 @@ from zhiji.llm.client import LLMClient
 from zhiji.media_service import MediaJobService, MediaStorage
 from zhiji.models import LLMModelConfig, TaskStatus
 from zhiji.platforms.cookies import profile_repository, set_profile_database
+from zhiji.reminders import ReminderService
 from zhiji.storage import TaskRepository
 from zhiji.storage.scope import ANY_USER, UserScope
 from zhiji.storage.tables import TaskRow, UserRow
@@ -299,6 +300,7 @@ def create_app(
     set_profile_database(auth_database)
     media_storage = MediaStorage(store.data_dir / "media")
     media_service = MediaJobService(auth_database, media_storage, config)
+    reminder_service = ReminderService(auth_database)
     # 显式工作区必须使用独立 worker，避免任务写入进程级默认数据库。
     task_worker = worker or (
         TaskWorker(database=auth_database) if data_dir is not None else None
@@ -450,6 +452,7 @@ def create_app(
             task_worker = get_worker()
         _install_note_handler(task_worker)
         media_service.install(task_worker)
+        reminder_service.install(task_worker)
         return task_worker
 
     @asynccontextmanager
@@ -1234,8 +1237,10 @@ def create_app(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    # ---- 笔记与待办 API（阶段 C · 工作区②）-------------------------------
-    app.include_router(create_notes_router(auth_database, _scope_user))
+    # ---- 笔记与待办 API（阶段 C · 工作区② / 阶段 D 提醒与习惯）-----------
+    app.include_router(
+        create_notes_router(auth_database, _scope_user, reminders=reminder_service)
+    )
     app.include_router(
         create_knowledge_router(
             auth_database,
@@ -1250,6 +1255,7 @@ def create_app(
             _scope_user,
             config=config,
             resolve_model=_resolve_model,
+            resolve_worker=_resolve_worker,
         )
     )
     app.include_router(

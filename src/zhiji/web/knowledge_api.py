@@ -11,7 +11,7 @@ from collections.abc import Callable
 from pathlib import PurePath
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -19,6 +19,7 @@ from zhiji.config import ConfigManager
 from zhiji.knowledge import (
     TEXT_MIME_TYPES,
     KnowledgeImportError,
+    extract_binary_document,
     extract_document_text,
     split_text,
 )
@@ -29,6 +30,7 @@ from zhiji.storage.knowledge_repository import (
     document_to_dict,
     library_to_dict,
 )
+from zhiji.storage.note_repository import NoteRepository
 
 _QUEUE_EMPTY = object()
 
@@ -54,6 +56,11 @@ class DocumentImport(BaseModel):
 
 class DocumentRename(BaseModel):
     title: str = Field(min_length=1, max_length=240)
+
+class NoteImport(BaseModel):
+    note_id: str = Field(min_length=1, max_length=36)
+    title: str | None = Field(default=None, max_length=240)
+    library_id: str | None = Field(default=None, max_length=36)
 
 
 class AskRequest(BaseModel):
@@ -259,6 +266,134 @@ def create_knowledge_router(
                 )
             }
 
+
+    @router.post("/api/knowledge/libraries/{library_id}/files")
+    async def import_file(
+        library_id: str, request: Request, filename: str = Query(min_length=1, max_length=255)
+    ) -> dict:
+        """上传 PDF / Office 二进制文档：解析成文本后建立索引。
+
+        与文本导入共用同一切片与入库流程；原始字节只在请求内存里流转，
+        不落盘（受 ``MAX_BINARY_BYTES`` 上限约束）。
+        """
+
+        from zhiji.docparse import BINARY_MIME_TYPES, MAX_BINARY_BYTES
+
+        scope = scope_user(request)
+        safe_name = PurePath(filename).name
+        if not safe_name:
+            raise HTTPException(status_code=400, detail="文件名不能为空")
+        data = bytearray()
+        size = 0
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            size += len(chunk)
+            if size > MAX_BINARY_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"文件超过二进制解析上限（{MAX_BINARY_BYTES // (1024 * 1024)} MiB）",
+                )
+            data.extend(chunk)
+        if size <= 0:
+            raise HTTPException(status_code=400, detail="上传文件不能为空")
+        try:
+            text, extension = extract_binary_document(safe_name, bytes(data))
+        except KnowledgeImportError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        chunks = split_text(text)
+        if not chunks:
+            raise HTTPException(status_code=400, detail="资料未能切分为可检索片段")
+        stem = PurePath(safe_name).stem
+        title = _clean_text(stem) or stem
+
+        mime_type = BINARY_MIME_TYPES.get(extension) or "application/octet-stream"
+        with database.session_scope() as session:
+            repo = KnowledgeRepository(session)
+            if repo.get_library(library_id, user_id=scope) is None:
+                raise HTTPException(status_code=404, detail="资料库不存在")
+            row = repo.create_document(
+                library_id=library_id,
+                title=title[:240],
+                filename=safe_name,
+                mime_type=mime_type,
+                content_text=text,
+                content_markdown=text,
+                chunks=chunks,
+                user_id=scope,
+            )
+            return {
+                "document": _document_payload(
+                    row,
+                    {"chunk_count": len(chunks), "char_count": len(text)},
+                )
+            }
+
+    @router.post("/api/knowledge/libraries/{library_id}/from-note")
+    def import_from_note(library_id: str, payload: NoteImport, request: Request) -> dict:
+        """把知记工作区的笔记自动入库到知识库（幂等）。
+
+        同一笔记重复导入不会产生第二份资料：按 ``source_type=note`` +
+        ``source_id=笔记 id`` 找到已有资料后原地替换正文与切片。
+        """
+
+        scope = scope_user(request)
+        with database.session_scope() as session:
+            repo = KnowledgeRepository(session)
+            if repo.get_library(library_id, user_id=scope) is None:
+                raise HTTPException(status_code=404, detail="资料库不存在")
+            note = NoteRepository(session).get(payload.note_id, user_id=scope)
+            if note is None:
+                raise HTTPException(status_code=404, detail="笔记不存在")
+            title = _clean_text(payload.title or "", fallback=note.title or "笔记")
+            text = " ".join(str(note.content or "").replace("\r\n", "\n").split())
+            if not text:
+                raise HTTPException(status_code=400, detail="笔记内容为空，无法入库")
+            chunks = split_text(text)
+            if not chunks:
+                raise HTTPException(status_code=400, detail="笔记未能切分为可检索片段")
+            existing = repo.find_document_by_source(
+                source_type="note",
+                source_id=note.id,
+                library_id=library_id,
+                user_id=scope,
+            )
+            if existing is not None:
+                row = repo.replace_document_content(
+                    existing.id,
+                    title=title[:240],
+                    filename=existing.filename or f"{note.id}.md",
+                    mime_type="text/markdown",
+                    content_text=text,
+                    content_markdown=text,
+                    chunks=chunks,
+                    library_id=library_id,
+                    user_id=scope,
+                )
+                assert row is not None
+                created = False
+            else:
+                row = repo.create_document(
+                    library_id=library_id,
+                    title=title[:240],
+                    filename=f"{note.id}.md",
+                    mime_type="text/markdown",
+                    content_text=text,
+                    content_markdown=text,
+                    chunks=chunks,
+                    user_id=scope,
+                    source_type="note",
+                    source_id=note.id,
+                )
+                created = True
+            return {
+                "document": _document_payload(
+                    row,
+                    {"chunk_count": len(chunks), "char_count": len(text)},
+                ),
+                "created": created,
+                "note_id": note.id,
+            }
     @router.get("/api/knowledge/documents/{document_id}")
     def get_document(document_id: str, request: Request) -> dict:
         scope = scope_user(request)

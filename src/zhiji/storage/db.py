@@ -98,10 +98,11 @@ class Database:
         )
 
     def create_all(self) -> None:
-        """按 ORM 定义建表（幂等），并为早期版本的库补上后续新增列。"""
+        """按 ORM 定义建表（幂等），并为早期版本的库补上后续新增列与索引。"""
 
         Base.metadata.create_all(self.engine)
         self._ensure_added_columns()
+        self._ensure_added_indexes()
 
     #: 后续版本新增的「可空」列：建表无法补列，这里做幂等的轻量迁移。
     #: 元组含义为 (表名, 列名, 列类型, 是否建索引)。
@@ -113,6 +114,56 @@ class Database:
         ("llm_credentials", "last_error", "VARCHAR(200)", False),
         ("platform_credentials", "last_checked_at", "DATETIME", False),
         ("platform_credentials", "last_error", "VARCHAR(200)", False),
+        # 阶段 D：任务调度。scheduled_at 让任务到期才被认领，dedupe_key 保证
+        # 跨工作区重复触发（视频产物转笔记、笔记入库）只入队一次。
+        ("tasks", "scheduled_at", "DATETIME", False),
+        ("tasks", "parent_id", "VARCHAR(36)", True),
+        ("tasks", "dedupe_key", "VARCHAR(120)", False),
+        # 阶段 D：笔记与待办的提醒、重复规则、习惯打卡。
+        ("notes", "remind_at", "DATETIME", True),
+        ("notes", "recurrence", "VARCHAR(32)", False),
+        ("notes", "habit_key", "VARCHAR(64)", False),
+        ("todos", "remind_at", "DATETIME", True),
+        ("todos", "recurrence", "VARCHAR(32)", False),
+        # 阶段 D：文档批处理把同一次提交的多篇文档归到一批。
+        ("documents", "batch_id", "VARCHAR(36)", True),
+        # 阶段 D：知识库资料的回流来源，用于笔记/视频产物自动入库的幂等。
+        ("knowledge_documents", "source_type", "VARCHAR(24)", True),
+        ("knowledge_documents", "source_id", "VARCHAR(36)", False),
+    )
+
+    #: 后续版本新增的索引。ORM 定义里的索引由 create_all 建好，这里补齐
+    #: 早期版本遗留的库；``required`` 列出索引依赖的列，缺列时跳过，
+    #: 避免在极简的旧表结构上建索引失败。
+    #: 元组含义为 (索引名, 表名, 索引列段, 是否唯一, 依赖列)。
+    _ADDED_INDEXES: tuple[tuple[str, str, str, bool, tuple[str, ...]], ...] = (
+        # 任务认领的热路径：按状态过滤 + 按到期时间排序。
+        (
+            "ix_tasks_status_scheduled_at",
+            "tasks",
+            "(status, scheduled_at)",
+            False,
+            ("status", "scheduled_at"),
+        ),
+        # 幂等入队：dedupe_key 唯一。SQLite / PostgreSQL 的唯一索引都不把
+        # NULL 当作重复值，所以未指定幂等键的任务不受限制。
+        (
+            "ux_tasks_dedupe_key",
+            "tasks",
+            "(dedupe_key)",
+            True,
+            ("dedupe_key",),
+        ),
+        # 待办提醒与日历视图都按到期时间扫。
+        ("ix_todos_remind_at", "todos", "(remind_at)", False, ("remind_at",)),
+        ("ix_notes_remind_at", "notes", "(remind_at)", False, ("remind_at",)),
+    )
+
+    #: 加列后的回填：旧库在该列上是 NULL，这里补成业务默认值，避免 ORM 里
+    #: 声明为非空的列在历史数据上读到 None。
+    #: 元组含义为 (表名, 列名, 回填值表达式)。
+    _COLUMN_BACKFILLS: tuple[tuple[str, str, str], ...] = (
+        ("knowledge_documents", "source_type", "'manual'"),
     )
 
     def _ensure_added_columns(self) -> None:
@@ -130,12 +181,37 @@ class Database:
                 conn.exec_driver_sql(
                     f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}"
                 )
+                # 列刚加上，清掉缓存，后面的索引检查才能看到它。
+                inspector.clear_cache()
             for table, column, _ddl_type, indexed in self._ADDED_COLUMNS:
                 if indexed and table in tables:
                     conn.exec_driver_sql(
                         f"CREATE INDEX IF NOT EXISTS ix_{table}_{column} "
                         f"ON {table} ({column})"
                     )
+            for table, column, value in self._COLUMN_BACKFILLS:
+                if table not in tables:
+                    continue
+                conn.exec_driver_sql(
+                    f"UPDATE {table} SET {column} = {value} WHERE {column} IS NULL"
+                )
+
+    def _ensure_added_indexes(self) -> None:
+        """补上 ``_ADDED_INDEXES`` 里登记的索引；依赖列缺失时跳过。"""
+
+        inspector = inspect(self.engine)
+        tables = set(inspector.get_table_names())
+        with self.engine.begin() as conn:
+            for name, table, columns, unique, required in self._ADDED_INDEXES:
+                if table not in tables:
+                    continue
+                existing = {col["name"] for col in inspector.get_columns(table)}
+                if not set(required).issubset(existing):
+                    continue
+                keyword = "CREATE UNIQUE INDEX" if unique else "CREATE INDEX"
+                conn.exec_driver_sql(
+                    f"{keyword} IF NOT EXISTS {name} ON {table} {columns}"
+                )
 
     def drop_all(self) -> None:
         """删除所有表，仅用于测试。"""

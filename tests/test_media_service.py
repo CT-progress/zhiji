@@ -15,6 +15,9 @@ import pytest
 from zhiji.config import ConfigManager
 from zhiji.media_service import (
     MEDIA_TASK_EXTRACT_AUDIO,
+    MEDIA_TASK_GRAYSCALE,
+    MEDIA_TASK_RESIZE,
+    MEDIA_TASK_ROTATE,
     MEDIA_TASK_TRANSCODE,
     MEDIA_TASK_TRIM,
     MediaJobService,
@@ -225,3 +228,49 @@ def test_silent_video_rejects_audio_extraction_and_restores_ready(
         assert media.status == "ready"
         assert "音轨" in media.error
     assert artifacts_for(database, media_id) == []
+
+
+def test_image_filters_produce_valid_artifacts(tmp_path: Path, media_setup) -> None:
+    database, worker, storage, _ = media_setup
+    from PIL import Image
+    source = tmp_path / "square.png"
+    Image.new("RGB", (8, 6), (120, 40, 200)).save(source)
+    media_id = add_media(database, storage, source, ".png")
+
+    rotate_id = run_task(worker, MEDIA_TASK_ROTATE, media_id, degrees=90)
+    assert task_row(database, rotate_id).status == TaskStatus.SUCCEEDED.value
+    rotated = artifacts_for(database, media_id)[0]
+    with Image.open(storage.resolve(rotated.storage_path)) as img:
+        assert (img.width, img.height) == (6, 8)
+
+    gray_id = run_task(worker, MEDIA_TASK_GRAYSCALE, media_id)
+    assert task_row(database, gray_id).status == TaskStatus.SUCCEEDED.value
+    gray = next(a for a in artifacts_for(database, media_id) if a.kind == "image")
+    assert gray.mime_type == "image/png"
+
+    resize_id = run_task(worker, MEDIA_TASK_RESIZE, media_id, width=16, height=12)
+    assert task_row(database, resize_id).status == TaskStatus.SUCCEEDED.value
+    resized = next(a for a in artifacts_for(database, media_id) if a.filename.endswith("-缩放.png"))
+    with Image.open(storage.resolve(resized.storage_path)) as img:
+        assert (img.width, img.height) == (16, 12)
+
+
+def test_webm_transcode_and_flac_extract(tmp_path: Path, media_setup) -> None:
+    database, worker, storage, _ = media_setup
+    video = make_video(tmp_path / "clip.mp4", duration=0.6)
+    media_id = add_media(database, storage, video, ".mp4")
+
+    webm_id = run_task(worker, MEDIA_TASK_TRANSCODE, media_id, format="webm")
+    assert task_row(database, webm_id).status == TaskStatus.SUCCEEDED.value
+    webm = next(a for a in artifacts_for(database, media_id) if a.filename.endswith(".webm"))
+    webm_probe = probe_media(storage.resolve(webm.storage_path), ".webm")
+    assert webm_probe.video_codec in ("vp9", "libvpx-vp9")
+    assert webm_probe.media_type == "video"
+
+    # 给视频加一条音轨以便提取 FLAC
+    audio = make_wav(tmp_path / "tone.wav", duration=0.6)
+    audio_id = add_media(database, storage, audio, ".wav")
+    flac_id = run_task(worker, MEDIA_TASK_EXTRACT_AUDIO, audio_id)
+    assert task_row(database, flac_id).status == TaskStatus.SUCCEEDED.value
+    flac = next(a for a in artifacts_for(database, audio_id) if a.kind == "audio")
+    assert str(probe_media(storage.resolve(flac.storage_path), ".mp3").audio_codec or "").startswith("mp3")

@@ -57,6 +57,8 @@ def document_to_dict(
         "size": row.size,
         "status": row.status,
         "error": row.error,
+        "source_type": row.source_type,
+        "source_id": row.source_id,
         "chunk_count": chunk_count,
         "char_count": char_count or len(row.content_text),
         "created_at": _iso(row.created_at),
@@ -158,6 +160,25 @@ class KnowledgeRepository:
         stmt = _apply_scope(stmt, KnowledgeDocumentRow.user_id, user_id)
         return self.session.scalars(stmt).first()
 
+    def find_document_by_source(
+        self,
+        *,
+        source_type: str,
+        source_id: str,
+        library_id: str | None = None,
+        user_id: UserScope = ANY_USER,
+    ) -> KnowledgeDocumentRow | None:
+        """按回流来源查资料；笔记 / 文档自动入库的幂等入口。"""
+
+        stmt = select(KnowledgeDocumentRow).where(
+            KnowledgeDocumentRow.source_type == source_type,
+            KnowledgeDocumentRow.source_id == source_id,
+        )
+        if library_id:
+            stmt = stmt.where(KnowledgeDocumentRow.library_id == library_id)
+        stmt = _apply_scope(stmt, KnowledgeDocumentRow.user_id, user_id)
+        return self.session.scalars(stmt).first()
+
     def create_document(
         self,
         *,
@@ -169,6 +190,8 @@ class KnowledgeRepository:
         content_markdown: str,
         chunks: list[dict],
         user_id: str | None = None,
+        source_type: str = "manual",
+        source_id: str | None = None,
     ) -> KnowledgeDocumentRow:
         row = KnowledgeDocumentRow(
             id=str(uuid4()),
@@ -182,6 +205,8 @@ class KnowledgeRepository:
             content_markdown=content_markdown,
             status="indexed",
             error="",
+            source_type=source_type,
+            source_id=source_id,
         )
         self.session.add(row)
         self.session.flush()
@@ -190,6 +215,57 @@ class KnowledgeRepository:
                 KnowledgeChunkRow(
                     document_id=row.id,
                     user_id=user_id,
+                    ordinal=chunk["ordinal"],
+                    text=chunk["text"],
+                    embedding_json=json.dumps(embedding_for(chunk["text"])),
+                    char_count=chunk["char_count"],
+                    start_offset=chunk["start_offset"],
+                    end_offset=chunk["end_offset"],
+                )
+            )
+        self.session.flush()
+        return row
+
+    def replace_document_content(
+        self,
+        document_id: str,
+        *,
+        title: str | None = None,
+        filename: str | None = None,
+        mime_type: str | None = None,
+        content_text: str,
+        content_markdown: str,
+        chunks: list[dict],
+        library_id: str | None = None,
+        user_id: UserScope = ANY_USER,
+    ) -> KnowledgeDocumentRow | None:
+        """幂等入库的更新路径：换正文、换切片，可选换标题与所在库。"""
+
+        row = self.get_document(document_id, user_id=user_id)
+        if row is None:
+            return None
+        self.session.execute(
+            delete(KnowledgeChunkRow).where(KnowledgeChunkRow.document_id == row.id)
+        )
+        if title is not None:
+            row.title = title
+        if filename is not None:
+            row.filename = filename
+        if mime_type is not None:
+            row.mime_type = mime_type
+        if library_id is not None:
+            row.library_id = library_id
+        row.content_text = content_text
+        row.content_markdown = content_markdown
+        row.size = len(content_text.encode("utf-8"))
+        row.status = "indexed"
+        row.error = ""
+        row.updated_at = datetime.now(UTC)
+        for chunk in chunks:
+            self.session.add(
+                KnowledgeChunkRow(
+                    document_id=row.id,
+                    user_id=row.user_id,
                     ordinal=chunk["ordinal"],
                     text=chunk["text"],
                     embedding_json=json.dumps(embedding_for(chunk["text"])),

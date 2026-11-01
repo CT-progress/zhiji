@@ -20,6 +20,9 @@ from zhiji.errors import TaskNotFoundError, TaskTransitionError, error_response
 from zhiji.media_service import (
     DEFAULT_MAX_UPLOAD_BYTES,
     MEDIA_TASK_EXTRACT_AUDIO,
+    MEDIA_TASK_GRAYSCALE,
+    MEDIA_TASK_RESIZE,
+    MEDIA_TASK_ROTATE,
     MEDIA_TASK_TRANSCODE,
     MEDIA_TASK_TRANSCRIBE,
     MEDIA_TASK_TRIM,
@@ -42,13 +45,16 @@ from zhiji.storage.scope import ANY_USER, UserScope
 from zhiji.storage.tables import MediaItemRow, TaskRow
 from zhiji.tasks import TaskWorker
 
-MediaAction = Literal["extract_audio", "transcode", "trim", "transcribe"]
+MediaAction = Literal["extract_audio", "transcode", "trim", "transcribe", "rotate", "grayscale", "resize"]
 _ACTIVE_STATUSES = {TaskStatus.PENDING.value, TaskStatus.RUNNING.value}
 _ACTION_TASKS = {
     "extract_audio": MEDIA_TASK_EXTRACT_AUDIO,
     "transcode": MEDIA_TASK_TRANSCODE,
     "trim": MEDIA_TASK_TRIM,
     "transcribe": MEDIA_TASK_TRANSCRIBE,
+    "rotate": MEDIA_TASK_ROTATE,
+    "grayscale": MEDIA_TASK_GRAYSCALE,
+    "resize": MEDIA_TASK_RESIZE,
 }
 
 
@@ -60,6 +66,21 @@ class MediaTaskCreate(BaseModel):
     action: MediaAction
     start_ms: int = Field(default=0, ge=0)
     end_ms: int | None = Field(default=None, ge=0)
+    format: str | None = Field(default=None, max_length=16)
+    degrees: int = Field(default=90, ge=0, le=360)
+    width: int | None = Field(default=None, ge=1, le=8192)
+    height: int | None = Field(default=None, ge=1, le=8192)
+
+
+class MediaBatchCreate(BaseModel):
+    media_ids: list[str] = Field(default_factory=list)
+    action: MediaAction
+    start_ms: int = Field(default=0, ge=0)
+    end_ms: int | None = Field(default=None, ge=0)
+    format: str | None = Field(default=None, max_length=16)
+    degrees: int = Field(default=90, ge=0, le=360)
+    width: int | None = Field(default=None, ge=1, le=8192)
+    height: int | None = Field(default=None, ge=1, le=8192)
 
 
 def _clean_title(value: str) -> str:
@@ -196,9 +217,11 @@ def _validate_action(media: MediaItemRow, action: MediaAction) -> None:
         if media.media_type == "image" or not media.audio_codec:
             raise MediaValidationError("该媒体没有可用于处理的音轨")
     elif action == "transcode" and media.media_type != "video":
-        raise MediaValidationError("MP4 转码仅支持视频素材")
+        raise MediaValidationError("转码仅支持视频素材")
     elif action == "trim" and media.media_type == "image":
         raise MediaValidationError("图片不支持时间裁剪")
+    elif action in {"rotate", "grayscale", "resize"} and media.media_type != "image":
+        raise MediaValidationError("该操作仅支持图片素材")
 
 
 def _disposition(filename: str, *, inline: bool) -> str:
@@ -547,6 +570,14 @@ def create_media_router(
         payload: dict[str, Any] = {"media_id": media_id}
         if body.action == "trim":
             payload.update({"start_ms": body.start_ms, "end_ms": body.end_ms})
+        if body.action == "transcode" and body.format:
+            payload["format"] = body.format
+        if body.action == "rotate":
+            payload["degrees"] = body.degrees
+        if body.action == "resize":
+            if body.width is None or body.height is None:
+                raise HTTPException(status_code=400, detail="缩放需要 width 与 height")
+            payload.update({"width": body.width, "height": body.height})
         try:
             task_id = worker.submit(
                 task_type=_ACTION_TASKS[body.action],
@@ -566,5 +597,125 @@ def create_media_router(
                 "task": _task_public(row),
                 "media": media_to_dict(fresh_media) if fresh_media is not None else None,
             }
+
+    # ---- 批量处理（阶段 D） ---------------------------------------------
+    def _batch_tasks(session: Session, batch_id: str, *, user_id: UserScope) -> list[TaskRow]:
+        stmt = (
+            select(TaskRow)
+            .where(TaskRow.parent_id == batch_id)
+            .order_by(TaskRow.created_at, TaskRow.id)
+        )
+        if user_id is None:
+            stmt = stmt.where(TaskRow.user_id.is_(None))
+        elif user_id is not ANY_USER:
+            stmt = stmt.where(TaskRow.user_id == user_id)
+        return list(session.scalars(stmt))
+
+    def _batch_summary(tasks: list[TaskRow]) -> dict:
+        summary = {
+            "total": len(tasks),
+            "pending": 0,
+            "running": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "cancelled": 0,
+        }
+        for task in tasks:
+            status = task.status
+            if status in summary:
+                summary[status] += 1
+        done = summary["succeeded"] + summary["failed"] + summary["cancelled"]
+        summary["progress"] = round(done * 100 / summary["total"]) if summary["total"] else 0
+        return summary
+
+    def _submit_media_payload(body, media_id: str) -> dict[str, Any]:
+        payload: dict[str, Any] = {"media_id": media_id}
+        if body.action == "trim":
+            payload.update({"start_ms": body.start_ms, "end_ms": body.end_ms})
+        if body.action == "transcode" and body.format:
+            payload["format"] = body.format
+        if body.action == "rotate":
+            payload["degrees"] = body.degrees
+        if body.action == "resize":
+            if body.width is None or body.height is None:
+                raise HTTPException(status_code=400, detail="缩放需要 width 与 height")
+            payload.update({"width": body.width, "height": body.height})
+        return payload
+
+    @router.post("/api/media/batch")
+    def batch_media(payload: MediaBatchCreate, request: Request) -> dict:
+        user_id = scope_user(request)
+        media_ids = [str(item).strip() for item in payload.media_ids if str(item).strip()]
+        if not media_ids:
+            raise HTTPException(status_code=400, detail="请至少选择一个媒体")
+        with database.session_scope() as session:
+            repo = MediaRepository(session)
+            for media_id in media_ids:
+                media = _media_or_404(repo, media_id, user_id=user_id)
+                try:
+                    _validate_action(media, payload.action)
+                except MediaValidationError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                if _active_media_tasks(session, media_id, user_id=user_id):
+                    raise HTTPException(status_code=409, detail=f"媒体已有处理任务: {media_id}")
+        worker = resolve_worker()
+        batch_id = str(uuid4())
+        task_ids: list[str] = []
+        for media_id in media_ids:
+            with database.session_scope() as session:
+                MediaRepository(session).update(
+                    media_id, user_id=user_id, status="processing", error=""
+                )
+            try:
+                task_id = worker.submit(
+                    task_type=_ACTION_TASKS[payload.action],
+                    payload=_submit_media_payload(payload, media_id),
+                    user_id=user_id,
+                    parent_id=batch_id,
+                )
+            except Exception:
+                with database.session_scope() as session:
+                    MediaRepository(session).update(
+                        media_id, user_id=user_id, status="ready", error=""
+                    )
+                raise
+            task_ids.append(task_id)
+        with database.session_scope() as session:
+            tasks = [TaskRepository(session).get(tid, user_id=user_id) for tid in task_ids]
+            return {
+                "batch_id": batch_id,
+                "tasks": [_task_public(task) for task in tasks if task is not None],
+                "summary": _batch_summary([task for task in tasks if task is not None]),
+            }
+
+    @router.get("/api/media/batches/{batch_id}")
+    def batch_status(batch_id: str, request: Request) -> dict:
+        user_id = scope_user(request)
+        with database.session_scope() as session:
+            tasks = _batch_tasks(session, batch_id, user_id=user_id)
+            if not tasks:
+                raise HTTPException(status_code=404, detail="批处理不存在")
+            return {
+                "batch_id": batch_id,
+                "tasks": [_task_public(task) for task in tasks],
+                "summary": _batch_summary(tasks),
+            }
+
+    @router.post("/api/media/batches/{batch_id}/run")
+    def batch_retry(batch_id: str, request: Request) -> dict:
+        user_id = scope_user(request)
+        worker = resolve_worker()
+        with database.session_scope() as session:
+            tasks = _batch_tasks(session, batch_id, user_id=user_id)
+            if not tasks:
+                raise HTTPException(status_code=404, detail="批处理不存在")
+            retried: list[str] = []
+            for task in tasks:
+                if task.status in {"failed", "cancelled"}:
+                    TaskRepository(session).requeue(task.id, reason="batch_retry")
+                    retried.append(task.id)
+        if retried:
+            worker.wake()
+        return {"batch_id": batch_id, "retried": retried, "count": len(retried)}
 
     return router

@@ -8,6 +8,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -54,6 +55,19 @@ class TaskRow(Base):
     )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    #: 到期时间；None 表示立即可执行。提醒、批量文档与批量媒体靠它延后执行。
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    #: 父任务 id：批量处理时子任务指向批次主任务，便于聚合整体进度。
+    parent_id: Mapped[str | None] = mapped_column(String(36), default=None, index=True)
+    #: 幂等键：同一个键只会存在一个任务，用于跨工作区重复触发去重。
+    dedupe_key: Mapped[str | None] = mapped_column(String(120), default=None)
+
+    __table_args__ = (
+        # 任务认领的热路径：按状态过滤后按到期时间排序。
+        Index("ix_tasks_status_scheduled_at", "status", "scheduled_at"),
+        # 幂等入队。唯一索引不把 NULL 视为重复值，未指定幂等键的任务不受限制。
+        Index("ux_tasks_dedupe_key", "dedupe_key", unique=True),
+    )
 
     def __repr__(self) -> str:
         return f"<TaskRow id={self.id!r} type={self.type!r} status={self.status!r}>"
@@ -271,6 +285,12 @@ class NoteRow(Base):
     content: Mapped[str] = mapped_column(Text, default="")
     tags: Mapped[str] = mapped_column(String(500), default="")
     pinned: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    #: 提醒时间；None 表示不提醒。日历视图按它聚合。
+    remind_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    #: 重复规则（如 daily / weekly / 自定义 RRULE 片段）；None 表示单次提醒。
+    recurrence: Mapped[str | None] = mapped_column(String(32), default=None)
+    #: 习惯打卡标识：同一个 key 的笔记视为同一条习惯记录。
+    habit_key: Mapped[str | None] = mapped_column(String(64), default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, index=True
@@ -296,6 +316,10 @@ class TodoRow(Base):
     note_id: Mapped[str | None] = mapped_column(
         ForeignKey("notes.id", ondelete="SET NULL"), default=None, index=True
     )
+    #: 提醒时间；None 表示不提醒。与 due_date 分离，截止日不等于提醒时刻。
+    remind_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    #: 重复规则（如 daily / weekly / 自定义 RRULE 片段）；None 表示单次待办。
+    recurrence: Mapped[str | None] = mapped_column(String(32), default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
@@ -319,6 +343,8 @@ class DocRow(Base):
     format: Mapped[str] = mapped_column(String(16), default="markdown")
     source_type: Mapped[str] = mapped_column(String(24), default="blank", index=True)
     source_id: Mapped[str | None] = mapped_column(String(36), default=None)
+    #: 批处理批次号：同一次提交的多篇文档共用一个批次，便于聚合进度。
+    batch_id: Mapped[str | None] = mapped_column(String(36), default=None, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, index=True
@@ -429,6 +455,10 @@ class KnowledgeDocumentRow(Base):
     content_markdown: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(20), default="indexed", index=True)
     error: Mapped[str] = mapped_column(Text, default="")
+    #: 回流来源：manual / note / media / doc。配合 source_id 实现自动入库的幂等。
+    source_type: Mapped[str] = mapped_column(String(24), default="manual", index=True)
+    #: 来源对象 id（笔记 id、视频任务 id 或文档 id）；manual 时为 None。
+    source_id: Mapped[str | None] = mapped_column(String(36), default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow

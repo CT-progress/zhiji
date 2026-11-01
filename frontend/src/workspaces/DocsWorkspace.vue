@@ -3,12 +3,22 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'v
 import {
   ArrowLeft, Check, CircleStop, Copy, Download, FileText, Library, LoaderCircle,
   MessageSquareText, NotebookPen, PenLine, Plus, RotateCcw, Save, Search, Sparkles,
+  ChevronDown, Layers, Play,
   Trash2, X,
 } from 'lucide-vue-next'
 import { api, streamSSE } from '../lib/api.js'
+import AppSelect from '../components/AppSelect.vue'
+import { useSplit } from '../lib/useSplit.js'
 import { useUiStore } from '../stores/ui.js'
 
 const ui = useUiStore()
+
+const {
+  style: splitStyle,
+  startDrag: startSplitDrag,
+  reset: resetSplit,
+  nudge: nudgeSplit,
+} = useSplit('docs', { left: 248, right: 320, minLeft: 190, maxLeft: 360, minRight: 260, maxRight: 480 })
 const documents = ref([])
 const sources = ref([])
 const stats = ref({ documents: 0, characters: 0, updated_today: 0, sources: 0 })
@@ -39,6 +49,24 @@ const createSearch = ref('')
 const creating = ref(false)
 const sourcesLoading = ref(false)
 const sourcesLoaded = ref(false)
+const exportFormat = ref('markdown')
+const exportMenuOpen = ref(false)
+const converting = ref(false)
+const convertFormat = ref('html')
+const batchOpen = ref(false)
+const batchSelected = ref([])
+const batchFormatOptions = [
+  { value: 'markdown', label: 'Markdown', hint: '保留结构，便于再编辑' },
+  { value: 'html', label: 'HTML', hint: '可直接在浏览器打开' },
+  { value: 'text', label: '纯文本', hint: '去掉所有格式' },
+]
+const batchFormat = ref('html')
+const batchSubmitting = ref(false)
+const batchId = ref(null)
+const batchTasks = ref([])
+const batchSummary = ref(null)
+const batchPolling = ref(null)
+const batchError = ref('')
 
 const actionMeta = {
   summarize: {
@@ -378,6 +406,7 @@ function clearDeleteArm() {
 
 function clearReplaceWholeArm() {
   if (replaceWholeTimer.value) clearTimeout(replaceWholeTimer.value)
+  if (batchPolling.value) clearInterval(batchPolling.value)
   replaceWholeTimer.value = null
   replaceWholeArmed.value = false
 }
@@ -409,13 +438,119 @@ async function removeCurrentDocument() {
 async function exportCurrentDocument() {
   if (!selectedId.value) return
   if (!(await flushSave())) return
+  const format = exportFormat.value || 'markdown'
   const anchor = window.document.createElement('a')
-  anchor.href = `/api/docs/${encodeURIComponent(selectedId.value)}/export`
+  anchor.href = `/api/docs/${encodeURIComponent(selectedId.value)}/export?target_format=${encodeURIComponent(format)}`
   anchor.download = ''
   window.document.body.appendChild(anchor)
   anchor.click()
   anchor.remove()
-  ui.showToast(draft.format === 'markdown' ? '已导出 Markdown' : '已导出纯文本')
+  const label = { markdown: 'Markdown', text: '纯文本', html: 'HTML' }[format] || 'Markdown'
+  ui.showToast(`已导出 ${label}`)
+}
+
+function toggleExportMenu() {
+  exportMenuOpen.value = !exportMenuOpen.value
+}
+
+function chooseExportFormat(format) {
+  exportFormat.value = format
+  exportMenuOpen.value = false
+  exportCurrentDocument()
+}
+
+async function convertCurrentDocument() {
+  if (!selectedId.value) return
+  if (!(await flushSave())) return
+  converting.value = true
+  try {
+    const data = await api(`/api/docs/${encodeURIComponent(selectedId.value)}/convert`, {
+      method: 'POST',
+      body: JSON.stringify({ target_format: convertFormat.value }),
+    })
+    ui.showToast('转换任务已提交')
+    if (data.batch_id) {
+      batchId.value = data.batch_id
+      batchOpen.value = true
+      await pollBatch(data.batch_id)
+    }
+  } catch (err) {
+    ui.showToast('转换失败：' + err.message)
+  } finally {
+    converting.value = false
+  }
+}
+
+function toggleBatchSelection(docId) {
+  const index = batchSelected.value.indexOf(docId)
+  if (index >= 0) batchSelected.value.splice(index, 1)
+  else batchSelected.value.push(docId)
+}
+
+async function submitBatch() {
+  if (!batchSelected.value.length) {
+    ui.showToast('请至少选择一篇文档')
+    return
+  }
+  batchSubmitting.value = true
+  batchError.value = ''
+  try {
+    const data = await api('/api/docs/batch', {
+      method: 'POST',
+      body: JSON.stringify({ doc_ids: batchSelected.value, action: 'convert', target_format: batchFormat.value }),
+    })
+    batchId.value = data.batch_id
+    batchTasks.value = data.tasks || []
+    batchSummary.value = data.summary || null
+    ui.showToast(`已提交 ${(data.tasks || []).length} 篇文档的批处理`)
+    await pollBatch(data.batch_id)
+  } catch (err) {
+    batchError.value = err.message
+    ui.showToast('批处理提交失败：' + err.message)
+  } finally {
+    batchSubmitting.value = false
+  }
+}
+
+async function pollBatch(id) {
+  if (batchPolling.value) clearInterval(batchPolling.value)
+  const tick = async () => {
+    try {
+      const data = await api(`/api/docs/batches/${encodeURIComponent(id)}`)
+      batchTasks.value = data.tasks || []
+      batchSummary.value = data.summary || null
+      const running = batchSummary.value && (batchSummary.value.pending > 0 || batchSummary.value.running > 0)
+      if (!running && batchSummary.value) {
+        if (batchPolling.value) { clearInterval(batchPolling.value); batchPolling.value = null }
+      }
+    } catch {
+      if (batchPolling.value) { clearInterval(batchPolling.value); batchPolling.value = null }
+    }
+  }
+  batchPolling.value = setInterval(tick, 1500)
+  tick()
+}
+
+async function retryBatch() {
+  if (!batchId.value) return
+  try {
+    await api(`/api/docs/batches/${encodeURIComponent(batchId.value)}/run`, { method: 'POST' })
+    ui.showToast('已重新调度失败任务')
+    await pollBatch(batchId.value)
+  } catch (err) {
+    ui.showToast('重试失败：' + err.message)
+  }
+}
+
+async function deleteBatchArtifacts() {
+  if (!batchId.value) return
+  try {
+    const data = await api(`/api/docs/batches/${encodeURIComponent(batchId.value)}/artifacts`, { method: 'DELETE' })
+    ui.showToast(`已删除 ${data.count || 0} 个转换产物`)
+    await loadDocuments()
+  } catch (err) {
+    ui.showToast('删除产物失败：' + err.message)
+  }
 }
 
 async function loadSources() {
@@ -705,8 +840,22 @@ onBeforeUnmount(() => {
         <button class="docs-icon-btn" type="button" title="保存 (Ctrl+S)" :disabled="!activeDoc || saving" @click="saveCurrent()">
           <Save :size="16" />
         </button>
-        <button class="docs-icon-btn" type="button" title="导出文档" :disabled="!activeDoc" @click="exportCurrentDocument">
-          <Download :size="16" />
+        <div class="docs-export-wrap">
+          <button class="docs-icon-btn" type="button" title="导出文档" :disabled="!activeDoc" @click="toggleExportMenu">
+            <Download :size="16" />
+          </button>
+          <div v-if="exportMenuOpen" class="docs-export-menu">
+            <button type="button" @click="chooseExportFormat('markdown')">Markdown <small>.md</small></button>
+            <button type="button" @click="chooseExportFormat('text')">纯文本 <small>.txt</small></button>
+            <button type="button" @click="chooseExportFormat('html')">HTML <small>.html</small></button>
+          </div>
+        </div>
+        <button class="docs-icon-btn" type="button" title="转换文档" :disabled="!activeDoc || converting" @click="convertCurrentDocument">
+          <LoaderCircle v-if="converting" class="spin" :size="16" />
+          <Layers v-else :size="16" />
+        </button>
+        <button class="docs-icon-btn" type="button" title="批量转换" @click="batchOpen = !batchOpen">
+          <Play :size="16" />
         </button>
         <button class="docs-icon-btn danger" :class="{ armed: deleteArmed }" type="button" :disabled="!activeDoc" :title="deleteArmed ? '再次点击确认删除' : '删除文档'" @click="removeCurrentDocument">
           <Trash2 :size="16" />
@@ -727,7 +876,7 @@ onBeforeUnmount(() => {
       </button>
     </nav>
 
-    <div class="docs-body">
+    <div class="docs-body" :style="splitStyle">
       <aside class="docs-register">
         <div class="docs-pane-head">
           <div>
@@ -790,6 +939,62 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </aside>
+
+      <aside v-if="batchOpen" class="docs-batch-panel">
+        <div class="docs-batch-head">
+          <div><span class="docs-kicker">BATCH CONVERT</span><h3>批量转换</h3></div>
+          <button class="docs-icon-btn" type="button" @click="batchOpen = false"><X :size="15" /></button>
+        </div>
+        <div class="docs-batch-controls">
+          <label>
+            <span>目标格式</span>
+            <AppSelect v-model="batchFormat" :options="batchFormatOptions" aria-label="输出格式" />
+          </label>
+          <div class="docs-batch-select-all">
+            <label><input type="checkbox" :checked="batchSelected.length === documents.length && documents.length > 0" @change="batchSelected = batchSelected.length === documents.length ? [] : documents.map((d) => d.id)" /> 全选</label>
+            <span>{{ batchSelected.length }}/{{ documents.length }}</span>
+          </div>
+        </div>
+        <div class="docs-batch-list">
+          <label v-for="entry in documents" :key="entry.id" class="docs-batch-item">
+            <input type="checkbox" :checked="batchSelected.includes(entry.id)" @change="toggleBatchSelection(entry.id)" />
+            <span class="docs-batch-title">{{ entry.title || '无标题文档' }}</span>
+            <small>{{ formatNumber(entry.characters) }} 字</small>
+          </label>
+        </div>
+        <div v-if="batchError" class="docs-inline-error">{{ batchError }}</div>
+        <div v-if="batchSummary" class="docs-batch-summary">
+          <span>成功 {{ batchSummary.succeeded }}</span><span>失败 {{ batchSummary.failed }}</span>
+          <span>进行中 {{ batchSummary.running }}</span><span>进度 {{ Math.round((batchSummary.progress || 0) * 100) }}%</span>
+        </div>
+        <div v-if="batchTasks.length" class="docs-batch-tasks">
+          <div v-for="task in batchTasks" :key="task.id" class="docs-batch-task">
+            <span :class="'docs-task-' + task.status"></span>
+            <span>{{ task.status }}</span>
+            <small>{{ task.progress ? Math.round(task.progress * 100) + '%' : '' }}</small>
+            <small v-if="task.error">{{ task.error }}</small>
+          </div>
+        </div>
+        <div class="docs-batch-actions">
+          <button type="button" class="primary" :disabled="batchSubmitting || !batchSelected.length" @click="submitBatch">
+            <LoaderCircle v-if="batchSubmitting" class="spin" :size="13" />
+            <Play v-else :size="13" />
+            {{ batchSubmitting ? '提交中' : '开始转换' }}
+          </button>
+          <button v-if="batchId" type="button" @click="retryBatch"><RotateCcw :size="13" />重试失败</button>
+          <button v-if="batchId" type="button" class="danger" @click="deleteBatchArtifacts"><Trash2 :size="13" />删除产物</button>
+        </div>
+      </aside>
+
+      <button
+        class="split-grip"
+        type="button"
+        aria-label="拖动调整左栏宽度"
+        @pointerdown="startSplitDrag('left', $event)"
+        @dblclick="resetSplit()"
+        @keydown.left.prevent="nudgeSplit('left', -16)"
+        @keydown.right.prevent="nudgeSplit('left', 16)"
+      ><span></span></button>
 
       <main class="docs-editor-pane">
         <div v-if="documentLoading" class="docs-editor-loading">
@@ -880,6 +1085,17 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </main>
+
+      <button
+        class="split-grip"
+        type="button"
+        aria-label="拖动调整右栏宽度"
+        @pointerdown="startSplitDrag('right', $event)"
+        @dblclick="resetSplit()"
+        @keydown.left.prevent="nudgeSplit('right', 16)"
+        @keydown.right.prevent="nudgeSplit('right', -16)"
+      ><span></span></button>
+
       <aside class="docs-assist-rail">
         <div class="docs-assist-head">
           <div>
@@ -1072,7 +1288,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   background:
     radial-gradient(circle at 72% 18%, rgba(91, 141, 239, 0.045), transparent 28%),
-    #151616;
+    var(--panel);
 }
 
 .docs-topbar {
@@ -1088,8 +1304,8 @@ onBeforeUnmount(() => {
   z-index: 4;
 }
 .docs-back {
-  width: 31px;
-  height: 31px;
+  width: 32px;
+  height: 32px;
   flex: none;
   display: grid;
   place-items: center;
@@ -1103,7 +1319,7 @@ onBeforeUnmount(() => {
 .docs-eyebrow,
 .docs-kicker {
   color: var(--faint);
-  font: 9px/1.3 Consolas, "Courier New", monospace;
+  font: 10px/1.3 Consolas, "Courier New", monospace;
   letter-spacing: 0.13em;
   text-transform: uppercase;
 }
@@ -1145,8 +1361,8 @@ onBeforeUnmount(() => {
 .docs-save-state.saving i { background: var(--warn); animation: docs-pulse 1s infinite; }
 .docs-save-state.dirty i { background: var(--warn); }
 .docs-icon-btn {
-  min-width: 31px;
-  height: 31px;
+  min-width: 32px;
+  height: 32px;
   padding: 0 8px;
   display: inline-flex;
   align-items: center;
@@ -1159,18 +1375,18 @@ onBeforeUnmount(() => {
   font-size: 10px;
   transition: background var(--t-fast), color var(--t-fast), border-color var(--t-fast);
 }
-.docs-icon-btn:hover:not(:disabled) { background: var(--surface); color: var(--text); border-color: #474747; }
+.docs-icon-btn:hover:not(:disabled) { background: var(--surface); color: var(--text); border-color: var(--border); }
 .docs-icon-btn:disabled { opacity: 0.35; cursor: default; }
 .docs-icon-btn.danger:hover:not(:disabled),
-.docs-icon-btn.danger.armed { border-color: rgba(239, 68, 68, 0.6); color: #ff7777; background: rgba(239, 68, 68, 0.09); }
+.docs-icon-btn.danger.armed { border-color: rgba(239, 68, 68, 0.6); color: var(--danger); background: rgba(239, 68, 68, 0.09); }
 .docs-mobile-nav { display: none; }
 
 .docs-body {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 246px minmax(0, 1fr) 312px;
-  gap: 10px;
+  grid-template-columns: var(--split-l, 248px) 10px minmax(0, 1fr) 10px var(--split-r, 320px);
+  gap: 0;
   padding: 10px 12px calc(var(--dock-h) + 12px);
   overflow: hidden;
 }
@@ -1184,7 +1400,7 @@ onBeforeUnmount(() => {
   background: var(--panel);
   overflow: hidden;
 }
-.docs-register { display: flex; flex-direction: column; border-radius: 6px; }
+.docs-register { display: flex; flex-direction: column; border-radius: var(--r-lg); box-shadow: var(--hi-edge), var(--elev-1); }
 .docs-pane-head,
 .docs-assist-head {
   flex: none;
@@ -1199,8 +1415,8 @@ onBeforeUnmount(() => {
 .docs-pane-head h2,
 .docs-assist-head h2 { margin: 3px 0 0; font-size: 14px; font-weight: 650; line-height: 1.2; }
 .docs-new-btn {
-  width: 30px;
-  height: 30px;
+  width: 36px;
+  height: 36px;
   display: grid;
   place-items: center;
   border: 1px solid var(--border);
@@ -1209,7 +1425,7 @@ onBeforeUnmount(() => {
   background: var(--accent-soft);
   transition: background var(--t-fast), border-color var(--t-fast);
 }
-.docs-new-btn:hover { background: rgba(16, 163, 127, 0.22); border-color: var(--accent); }
+.docs-new-btn:hover { background: rgba(55, 179, 148, 0.22); border-color: var(--accent); }
 .docs-search,
 .docs-source-search {
   flex: none;
@@ -1221,11 +1437,11 @@ onBeforeUnmount(() => {
   padding: 0 9px;
   border: 1px solid var(--border-soft);
   border-radius: 4px;
-  background: #191a1a;
+  background: var(--bg);
   color: var(--faint);
 }
 .docs-search:focus-within,
-.docs-source-search:focus-within { border-color: #45675d; color: var(--accent); }
+.docs-source-search:focus-within { border-color: rgba(55, 179, 148, 0.35); color: var(--accent); }
 .docs-search input,
 .docs-source-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 11px; color: var(--text); }
 .docs-search input::placeholder,
@@ -1236,7 +1452,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border);
   border-radius: 3px;
   color: var(--faint);
-  font: 9px/1.2 Consolas, "Courier New", monospace;
+  font: 10px/1.2 Consolas, "Courier New", monospace;
 }
 .docs-register-list { flex: 1; min-height: 0; overflow: auto; padding: 0 6px 8px; }
 .docs-entry {
@@ -1251,17 +1467,17 @@ onBeforeUnmount(() => {
   color: var(--muted);
   transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
 }
-.docs-entry:hover { background: #1c1d1d; color: var(--text); }
-.docs-entry.active { border-left-color: var(--accent); background: linear-gradient(90deg, rgba(16, 163, 127, 0.1), transparent 78%); color: var(--text); }
+.docs-entry:hover { background: var(--bg); color: var(--text); }
+.docs-entry.active { border-left-color: var(--accent); background: linear-gradient(90deg, rgba(55, 179, 148, 0.1), transparent 78%); color: var(--text); }
 .docs-entry-number { padding-top: 1px; color: var(--faint); font: 10px/1.4 Consolas, "Courier New", monospace; }
 .docs-entry.active .docs-entry-number { color: var(--accent); }
 .docs-entry-body { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .docs-entry-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .docs-entry-line strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
-.docs-entry-line small { color: var(--faint); font: 7px/1 Consolas, "Courier New", monospace; letter-spacing: 0.08em; }
+.docs-entry-line small { color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; letter-spacing: 0.08em; }
 .docs-entry.active .docs-entry-line small { color: var(--info); }
 .docs-entry-excerpt { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; color: var(--faint); font-size: 10px; line-height: 1.5; }
-.docs-entry-meta { display: flex; justify-content: space-between; gap: 5px; color: #595959; font: 8px/1.3 Consolas, "Courier New", monospace; }
+.docs-entry-meta { display: flex; justify-content: space-between; gap: 5px; color: var(--faint); font: 10px/1.3 Consolas, "Courier New", monospace; }
 .docs-list-state,
 .docs-source-state {
   display: flex;
@@ -1284,19 +1500,19 @@ onBeforeUnmount(() => {
 }
 .docs-list-empty strong { color: var(--muted); font-size: 12px; }
 .docs-list-empty span { max-width: 150px; font-size: 10px; line-height: 1.55; }
-.docs-list-empty button { margin-top: 4px; color: var(--accent); font-size: 10px; }
-.docs-register-foot { flex: none; padding: 10px; border-top: 1px solid var(--border-soft); background: #131414; }
-.docs-register-rule { display: flex; align-items: center; gap: 7px; margin-bottom: 8px; color: var(--faint); font: 8px/1 Consolas, "Courier New", monospace; letter-spacing: 0.1em; }
+.docs-list-empty button { margin-top: 4px; color: var(--accent); font-size: 11px; }
+.docs-register-foot { flex: none; padding: 10px; border-top: 1px solid var(--border-soft); background: var(--sidebar); }
+.docs-register-rule { display: flex; align-items: center; gap: 7px; margin-bottom: 8px; color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; letter-spacing: 0.1em; }
 .docs-register-rule i { flex: 1; height: 1px; background: var(--border-soft); }
 .docs-register-foot dl { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin: 0 0 9px; }
 .docs-register-foot dl div { padding: 5px 4px; border: 1px solid var(--border-soft); border-radius: 3px; text-align: center; }
-.docs-register-foot dt { color: var(--faint); font-size: 8px; }
+.docs-register-foot dt { color: var(--faint); font-size: 10px; }
 .docs-register-foot dd { margin: 2px 0 0; color: var(--muted); font: 10px/1.2 Consolas, "Courier New", monospace; }
 .docs-source-shortcuts { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
-.docs-source-shortcuts button { display: flex; align-items: center; justify-content: center; gap: 4px; min-height: 28px; border: 1px solid var(--border-soft); border-radius: 3px; color: var(--faint); font-size: 8px; }
-.docs-source-shortcuts button:hover { color: var(--accent); border-color: #3e5f56; background: var(--accent-soft); }
+.docs-source-shortcuts button { display: flex; align-items: center; justify-content: center; gap: 4px; min-height: 34px; border: 1px solid var(--border-soft); border-radius: 3px; color: var(--faint); font-size: 11px; }
+.docs-source-shortcuts button:hover { color: var(--accent); border-color: rgba(55, 179, 148, 0.35); background: var(--accent-soft); }
 
-.docs-editor-pane { position: relative; display: flex; flex-direction: column; background: #191a19; border-radius: 6px; }
+.docs-editor-pane { position: relative; display: flex; flex-direction: column; background: var(--bg); border-radius: var(--r-lg); box-shadow: var(--hi-edge), var(--elev-1); }
 .docs-editor-loading { flex: 1; display: flex; align-items: center; justify-content: center; gap: 9px; color: var(--faint); font-size: 11px; }
 .docs-editor-shell { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .docs-editor-caption {
@@ -1308,13 +1524,13 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 10px;
   border-bottom: 1px solid var(--border-soft);
-  background: #161717;
+  background: var(--panel);
 }
 .docs-editor-caption > div { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.docs-format-pill { padding: 2px 5px; border: 1px solid var(--border); border-radius: 3px; color: var(--faint); font: 7px/1.2 Consolas, "Courier New", monospace; letter-spacing: 0.07em; }
-.docs-editor-caption-meta { color: var(--faint); font: 8px/1 Consolas, "Courier New", monospace; white-space: nowrap; }
+.docs-format-pill { padding: 2px 5px; border: 1px solid var(--border); border-radius: 3px; color: var(--faint); font: 10px/1.2 Consolas, "Courier New", monospace; letter-spacing: 0.07em; }
+.docs-editor-caption-meta { color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; white-space: nowrap; }
 .docs-editor-caption-meta span + span { padding-left: 8px; border-left: 1px solid var(--border-soft); }
-.docs-paper-scroll { flex: 1; min-height: 0; overflow: auto; padding: 14px; background: radial-gradient(circle at 50% 0, rgba(232, 225, 212, 0.06), transparent 45%), #191a19; }
+.docs-paper-scroll { flex: 1; min-height: 0; overflow: auto; padding: 14px; background: radial-gradient(circle at 50% 0, rgba(232, 225, 212, 0.06), transparent 45%), var(--bg); }
 .docs-paper {
   position: relative;
   width: min(820px, 100%);
@@ -1346,7 +1562,7 @@ onBeforeUnmount(() => {
   right: 0;
   width: 18px;
   height: 18px;
-  background: linear-gradient(225deg, #191a19 50%, rgba(102, 88, 63, 0.28) 51%);
+  background: linear-gradient(225deg, var(--bg) 50%, rgba(102, 88, 63, 0.28) 51%);
 }
 .docs-paper-head {
   position: relative;
@@ -1356,7 +1572,7 @@ onBeforeUnmount(() => {
   padding-bottom: 8px;
   border-bottom: 1px solid rgba(72, 63, 49, 0.22);
   color: rgba(63, 56, 43, 0.53);
-  font: 8px/1.3 Consolas, "Courier New", monospace;
+  font: 10px/1.3 Consolas, "Courier New", monospace;
   letter-spacing: 0.1em;
 }
 .docs-paper-title {
@@ -1372,7 +1588,7 @@ onBeforeUnmount(() => {
   letter-spacing: 0.01em;
 }
 .docs-paper-title::placeholder { color: rgba(55, 49, 39, 0.32); }
-.docs-paper-meta { position: relative; display: flex; justify-content: space-between; gap: 12px; padding-bottom: 13px; border-bottom: 1px solid rgba(72, 63, 49, 0.16); color: rgba(63, 56, 43, 0.48); font: 8px/1.3 Consolas, "Courier New", monospace; letter-spacing: 0.04em; }
+.docs-paper-meta { position: relative; display: flex; justify-content: space-between; gap: 12px; padding-bottom: 13px; border-bottom: 1px solid rgba(72, 63, 49, 0.16); color: rgba(63, 56, 43, 0.48); font: 10px/1.3 Consolas, "Courier New", monospace; letter-spacing: 0.04em; }
 .docs-paper-content {
   position: relative;
   width: 100%;
@@ -1387,12 +1603,12 @@ onBeforeUnmount(() => {
   background: transparent;
   color: #343129;
   font: 15px/2.05 "Iowan Old Style", "Source Han Serif SC", "Noto Serif SC", "Songti SC", serif;
-  caret-color: #27715f;
+  caret-color: var(--accent);
   field-sizing: content;
 }
 .docs-paper-content::placeholder { color: rgba(58, 52, 42, 0.36); }
-.docs-paper-content::selection { background: rgba(16, 163, 127, 0.2); }
-.docs-paper-foot { position: relative; margin-top: 22px; padding-top: 8px; border-top: 1px solid rgba(72, 63, 49, 0.18); display: flex; justify-content: space-between; color: rgba(63, 56, 43, 0.45); font: 7px/1.2 Consolas, "Courier New", monospace; letter-spacing: 0.09em; }
+.docs-paper-content::selection { background: rgba(55, 179, 148, 0.2); }
+.docs-paper-foot { position: relative; margin-top: 22px; padding-top: 8px; border-top: 1px solid rgba(72, 63, 49, 0.18); display: flex; justify-content: space-between; color: rgba(63, 56, 43, 0.45); font: 10px/1.2 Consolas, "Courier New", monospace; letter-spacing: 0.09em; }
 .docs-editor-status {
   flex: none;
   height: 30px;
@@ -1401,9 +1617,9 @@ onBeforeUnmount(() => {
   gap: 13px;
   padding: 0 12px;
   border-top: 1px solid var(--border-soft);
-  background: #141515;
+  background: var(--sidebar);
   color: var(--faint);
-  font: 8px/1 Consolas, "Courier New", monospace;
+  font: 10px/1 Consolas, "Courier New", monospace;
 }
 .docs-status-left { display: flex; align-items: center; gap: 5px; }
 .docs-status-left i { width: 5px; height: 5px; border-radius: 50%; background: var(--faint); }
@@ -1423,10 +1639,10 @@ onBeforeUnmount(() => {
   align-items: center;
   color: rgba(48, 43, 34, 0.6);
   background: var(--docs-paper);
-  box-shadow: 9px 10px 0 #202120, 10px 11px 0 var(--border-soft);
+  box-shadow: 9px 10px 0 var(--surface), 10px 11px 0 var(--border-soft);
   transform: rotate(-2.5deg);
 }
-.docs-empty-sheet > span { align-self: flex-start; margin-bottom: 30px; color: rgba(48, 43, 34, 0.35); font: 8px/1 Consolas, "Courier New", monospace; }
+.docs-empty-sheet > span { align-self: flex-start; margin-bottom: 30px; color: rgba(48, 43, 34, 0.35); font: 10px/1 Consolas, "Courier New", monospace; }
 .docs-empty-sheet i { width: 100%; height: 1px; margin-top: 13px; background: rgba(48, 43, 34, 0.13); }
 .docs-editor-empty h2 { margin: 8px 0 6px; font-size: 18px; font-weight: 600; }
 .docs-editor-empty p { max-width: 400px; margin: 0; color: var(--faint); font-size: 11px; line-height: 1.7; }
@@ -1444,9 +1660,9 @@ onBeforeUnmount(() => {
 }
 .docs-empty-actions button:hover { border-color: var(--accent); color: var(--accent); }
 .docs-empty-actions button.primary { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
-.docs-assist-rail { display: flex; flex-direction: column; border-radius: 6px; background: #141515; }
+.docs-assist-rail { display: flex; flex-direction: column; border-radius: var(--r-lg); background: var(--sidebar); box-shadow: var(--hi-edge), var(--elev-1); }
 .docs-assist-head { min-height: 63px; }
-.docs-ai-live { display: flex; align-items: center; gap: 5px; color: var(--accent); font: 8px/1 Consolas, "Courier New", monospace; letter-spacing: 0.06em; }
+.docs-ai-live { display: flex; align-items: center; gap: 5px; color: var(--accent); font: 10px/1 Consolas, "Courier New", monospace; letter-spacing: 0.06em; }
 .docs-ai-live i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
 .docs-ai-live.busy { color: var(--warn); }
 .docs-ai-live.busy i { animation: docs-pulse 0.9s infinite; }
@@ -1473,21 +1689,21 @@ onBeforeUnmount(() => {
   color: var(--muted);
   transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
 }
-.docs-action-grid button:hover:not(:disabled) { background: #1b1c1c; border-color: #444; }
-.docs-action-grid button.active { border-color: rgba(16, 163, 127, 0.65); background: rgba(16, 163, 127, 0.09); color: var(--text); }
+.docs-action-grid button:hover:not(:disabled) { background: var(--surface); border-color: var(--border); }
+.docs-action-grid button.active { border-color: rgba(55, 179, 148, 0.65); background: rgba(55, 179, 148, 0.09); color: var(--text); }
 .docs-action-grid button:disabled { opacity: 0.38; cursor: default; }
-.docs-action-grid button > span { grid-row: 1 / 3; color: var(--faint); font: 8px/1.2 Consolas, "Courier New", monospace; }
+.docs-action-grid button > span { grid-row: 1 / 3; color: var(--faint); font: 10px/1.2 Consolas, "Courier New", monospace; }
 .docs-action-grid button.active > span { color: var(--accent); }
 .docs-action-grid strong { font-size: 11px; font-weight: 600; }
-.docs-action-grid small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font-size: 8px; }
+.docs-action-grid small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font-size: 10px; }
 .docs-assist-brief { flex: none; padding: 11px; border-bottom: 1px solid var(--border-soft); }
-.docs-brief-label { display: flex; align-items: center; gap: 5px; color: var(--info); font-size: 9px; }
+.docs-brief-label { display: flex; align-items: center; gap: 5px; color: var(--info); font-size: 10px; }
 .docs-brief-label span { flex: 1; }
-.docs-brief-label small { color: var(--faint); font: 8px/1 Consolas, "Courier New", monospace; }
-.docs-assist-brief > p { margin: 7px 0 0; color: var(--faint); font-size: 9px; line-height: 1.55; }
+.docs-brief-label small { color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; }
+.docs-assist-brief > p { margin: 7px 0 0; color: var(--faint); font-size: 10px; line-height: 1.55; }
 .docs-instruction { display: flex; flex-direction: column; gap: 5px; margin-top: 9px; }
-.docs-instruction > span { display: flex; justify-content: space-between; color: var(--muted); font-size: 9px; }
-.docs-instruction > span b { color: var(--faint); font-size: 8px; font-weight: 400; }
+.docs-instruction > span { display: flex; justify-content: space-between; color: var(--muted); font-size: 10px; }
+.docs-instruction > span b { color: var(--faint); font-size: 10px; font-weight: 400; }
 .docs-instruction textarea {
   width: 100%;
   min-height: 52px;
@@ -1496,18 +1712,18 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border);
   border-radius: 4px;
   outline: 0;
-  background: #191a1a;
+  background: var(--bg);
   color: var(--text);
   font-size: 10px;
   line-height: 1.55;
 }
-.docs-instruction textarea:focus { border-color: #45675d; }
-.docs-instruction textarea::placeholder { color: #515151; }
-.docs-selection-hint { color: var(--faint); font-size: 8px; }
+.docs-instruction textarea:focus { border-color: rgba(55, 179, 148, 0.35); }
+.docs-instruction textarea::placeholder { color: var(--faint); }
+.docs-selection-hint { color: var(--faint); font-size: 10px; }
 .docs-summary-brief { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px; margin-top: 9px; }
-.docs-summary-brief > span { grid-column: 1 / -1; color: var(--faint); font-size: 8px; }
-.docs-summary-brief div { padding: 6px; border: 1px solid var(--border-soft); border-radius: 3px; color: var(--muted); font-size: 8px; }
-.docs-summary-brief b { display: block; margin-bottom: 2px; color: var(--faint); font: 7px/1 Consolas, "Courier New", monospace; }
+.docs-summary-brief > span { grid-column: 1 / -1; color: var(--faint); font-size: 10px; }
+.docs-summary-brief div { padding: 6px; border: 1px solid var(--border-soft); border-radius: 3px; color: var(--muted); font-size: 10px; }
+.docs-summary-brief b { display: block; margin-bottom: 2px; color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; }
 .docs-assist-output {
   flex: 1;
   min-height: 150px;
@@ -1516,7 +1732,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   background:
     linear-gradient(rgba(255, 255, 255, 0.018) 1px, transparent 1px),
-    #111212;
+    var(--sidebar);
   background-size: 100% 24px;
 }
 .docs-output-head {
@@ -1528,30 +1744,30 @@ onBeforeUnmount(() => {
   gap: 5px;
   border-bottom: 1px solid var(--border-soft);
   color: var(--faint);
-  font-size: 8px;
+  font-size: 10px;
 }
 .docs-output-head > span:first-child { display: flex; align-items: center; gap: 5px; flex: 1; }
-.docs-model-name { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #626262; font: 7px/1 Consolas, "Courier New", monospace; text-transform: uppercase; }
+.docs-model-name { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; text-transform: uppercase; }
 .docs-thinking { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 18px; text-align: center; color: var(--faint); }
 .docs-thinking > span { display: flex; gap: 3px; margin-bottom: 3px; }
 .docs-thinking i { width: 4px; height: 14px; background: var(--accent); animation: docs-wave 1s infinite ease-in-out; }
 .docs-thinking i:nth-child(2) { animation-delay: 0.12s; }
 .docs-thinking i:nth-child(3) { animation-delay: 0.24s; }
-.docs-thinking strong { color: var(--muted); font-size: 10px; font-weight: 500; }
-.docs-thinking small { font-size: 8px; }
+.docs-thinking strong { color: var(--muted); font-size: 11px; font-weight: 500; }
+.docs-thinking small { font-size: 10px; }
 .docs-output-body { flex: 1; overflow: auto; padding: 11px; position: relative; }
 .docs-output-body pre { margin: 0; color: #c6c6c3; font: 10px/1.75 "Iowan Old Style", "Source Han Serif SC", "Noto Serif SC", "Songti SC", serif; white-space: pre-wrap; word-break: break-word; }
 .docs-cursor { display: inline-block; width: 5px; height: 12px; vertical-align: -2px; background: var(--accent); animation: docs-blink 0.85s steps(1) infinite; }
 .docs-output-empty { flex: 1; padding: 22px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; text-align: center; color: var(--faint); }
-.docs-output-empty svg { color: #3f5c54; }
-.docs-output-empty strong { color: var(--muted); font-size: 10px; font-weight: 500; }
-.docs-output-empty p { max-width: 220px; margin: 0; font-size: 8px; line-height: 1.65; }
-.docs-output-error { flex: 1; padding: 18px; color: #b17777; }
-.docs-output-error strong { font-size: 10px; }
-.docs-output-error p { margin: 6px 0 10px; font-size: 9px; line-height: 1.55; }
-.docs-output-error button { padding: 4px 8px; border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 3px; color: #e58d8d; font-size: 9px; }
-.docs-stopped-note { flex: none; padding: 5px 10px; border-top: 1px solid var(--border-soft); color: var(--warn); font-size: 8px; }
-.docs-assist-actions { flex: none; padding: 8px; border-top: 1px solid var(--border-soft); background: #151616; }
+.docs-output-empty svg { color: rgba(55, 179, 148, 0.35); }
+.docs-output-empty strong { color: var(--muted); font-size: 11px; font-weight: 500; }
+.docs-output-empty p { max-width: 220px; margin: 0; font-size: 10px; line-height: 1.65; }
+.docs-output-error { flex: 1; padding: 18px; color: rgba(239, 68, 68, 0.5); }
+.docs-output-error strong { font-size: 11px; }
+.docs-output-error p { margin: 6px 0 10px; font-size: 10px; line-height: 1.55; }
+.docs-output-error button { padding: 4px 8px; border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 3px; color: var(--danger); font-size: 11px; }
+.docs-stopped-note { flex: none; padding: 5px 10px; border-top: 1px solid var(--border-soft); color: var(--warn); font-size: 10px; }
+.docs-assist-actions { flex: none; padding: 8px; border-top: 1px solid var(--border-soft); background: var(--panel); }
 .docs-run {
   width: 100%;
   min-height: 34px;
@@ -1565,16 +1781,16 @@ onBeforeUnmount(() => {
   color: var(--accent);
   font-size: 10px;
 }
-.docs-run:hover:not(:disabled) { background: rgba(16, 163, 127, 0.22); }
+.docs-run:hover:not(:disabled) { background: rgba(55, 179, 148, 0.22); }
 .docs-run:disabled { opacity: 0.4; }
-.docs-run kbd { margin-left: auto; margin-right: 5px; border-color: rgba(16, 163, 127, 0.25); color: rgba(16, 163, 127, 0.65); }
-.docs-run.stop { border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.08); color: var(--warn); }
+.docs-run kbd { margin-left: auto; margin-right: 5px; border-color: rgba(55, 179, 148, 0.25); color: rgba(55, 179, 148, 0.65); }
+.docs-run.stop { border-color: rgba(232, 178, 75, 0.55); background: rgba(232, 178, 75, 0.08); color: var(--warn); }
 .docs-output-actions { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 6px; }
-.docs-output-actions button { min-height: 25px; padding: 0 6px; display: inline-flex; align-items: center; gap: 3px; border: 1px solid var(--border-soft); border-radius: 3px; color: var(--faint); font-size: 8px; }
+.docs-output-actions button { min-height: 32px; padding: 0 6px; display: inline-flex; align-items: center; gap: 3px; border: 1px solid var(--border-soft); border-radius: 3px; color: var(--faint); font-size: 11px; }
 .docs-output-actions button:hover:not(:disabled) { color: var(--text); border-color: var(--border); background: var(--surface); }
 .docs-output-actions button:disabled { opacity: 0.3; }
-.docs-output-actions button.armed { border-color: rgba(245, 158, 11, 0.5); color: var(--warn); }
-.docs-assist-foot { flex: none; height: 25px; padding: 0 9px; display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--border-soft); color: #525252; font: 7px/1 Consolas, "Courier New", monospace; }
+.docs-output-actions button.armed { border-color: rgba(232, 178, 75, 0.5); color: var(--warn); }
+.docs-assist-foot { flex: none; height: 25px; padding: 0 9px; display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--border-soft); color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; }
 .docs-assist-foot span:first-child { flex: 1; }
 
 .docs-modal-layer {
@@ -1594,14 +1810,14 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid #3b3c3c;
+  border: 1px solid var(--border);
   border-radius: 7px;
-  background: #161717;
+  background: var(--panel);
   box-shadow: 0 28px 80px rgba(0, 0, 0, 0.58);
 }
 .docs-modal-head { flex: none; padding: 16px 17px 13px; display: flex; align-items: flex-start; justify-content: space-between; border-bottom: 1px solid var(--border-soft); }
 .docs-modal-head h2 { margin: 4px 0 0; font-size: 16px; font-weight: 600; }
-.docs-modal-head > button { width: 29px; height: 29px; display: grid; place-items: center; border: 1px solid var(--border-soft); border-radius: 4px; color: var(--faint); }
+.docs-modal-head > button { width: 32px; height: 32px; display: grid; place-items: center; border: 1px solid var(--border-soft); border-radius: 4px; color: var(--faint); }
 .docs-modal-head > button:hover { color: var(--text); background: var(--surface); }
 .docs-create-types { flex: none; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; padding: 13px 17px 8px; }
 .docs-create-types button {
@@ -1618,33 +1834,33 @@ onBeforeUnmount(() => {
   text-align: left;
   color: var(--faint);
 }
-.docs-create-types button:hover { border-color: #454545; background: #1b1c1c; }
+.docs-create-types button:hover { border-color: var(--border); background: var(--surface); }
 .docs-create-types button.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
 .docs-create-types svg { grid-row: 1 / 3; align-self: center; }
 .docs-create-types strong { color: var(--muted); font-size: 11px; font-weight: 600; }
 .docs-create-types button.active strong { color: var(--text); }
-.docs-create-types small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 8px; }
+.docs-create-types small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
 .docs-create-title { flex: none; display: flex; flex-direction: column; gap: 5px; padding: 6px 17px 7px; }
-.docs-create-title > span { display: flex; justify-content: space-between; color: var(--muted); font-size: 9px; }
-.docs-create-title small { color: var(--faint); font-size: 8px; }
-.docs-create-title input { height: 36px; padding: 0 10px; border: 1px solid var(--border); border-radius: 4px; outline: 0; background: #191a1a; font-size: 12px; }
-.docs-create-title input:focus { border-color: #45675d; }
+.docs-create-title > span { display: flex; justify-content: space-between; color: var(--muted); font-size: 10px; }
+.docs-create-title small { color: var(--faint); font-size: 10px; }
+.docs-create-title input { height: 36px; padding: 0 10px; border: 1px solid var(--border); border-radius: 4px; outline: 0; background: var(--bg); font-size: 12px; }
+.docs-create-title input:focus { border-color: rgba(55, 179, 148, 0.35); }
 .docs-source-search { margin: 3px 17px 7px; flex: none; }
-.docs-source-list { flex: 1; min-height: 100px; overflow: auto; margin: 0 17px; border: 1px solid var(--border-soft); border-radius: 4px; background: #121313; }
+.docs-source-list { flex: 1; min-height: 100px; overflow: auto; margin: 0 17px; border: 1px solid var(--border-soft); border-radius: 4px; background: var(--sidebar); }
 .docs-source-list > button { width: 100%; display: grid; grid-template-columns: 37px minmax(0, 1fr) 20px; gap: 8px; align-items: center; padding: 10px; text-align: left; border-bottom: 1px solid var(--border-soft); }
 .docs-source-list > button:last-of-type { border-bottom: 0; }
-.docs-source-list > button:hover { background: #1a1b1b; }
-.docs-source-list > button.active { background: rgba(16, 163, 127, 0.08); }
-.docs-source-type { color: var(--faint); font: 8px/1 Consolas, "Courier New", monospace; letter-spacing: 0.06em; }
+.docs-source-list > button:hover { background: var(--bg); }
+.docs-source-list > button.active { background: rgba(55, 179, 148, 0.08); }
+.docs-source-type { color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; letter-spacing: 0.06em; }
 .docs-source-list > button.active .docs-source-type { color: var(--accent); }
 .docs-source-copy { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .docs-source-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; font-weight: 500; }
-.docs-source-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font-size: 8px; }
+.docs-source-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font-size: 10px; }
 .docs-source-check { color: var(--accent); }
 .docs-source-state { min-height: 100px; }
 .docs-modal-foot { flex: none; display: flex; align-items: center; gap: 7px; padding: 13px 17px; border-top: 1px solid var(--border-soft); }
-.docs-modal-foot > span { flex: 1; color: var(--faint); font-size: 8px; }
-.docs-modal-foot > button { min-height: 32px; padding: 0 12px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); font-size: 10px; }
+.docs-modal-foot > span { flex: 1; color: var(--faint); font-size: 10px; }
+.docs-modal-foot > button { min-height: 36px; padding: 0 12px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); font-size: 11px; }
 .docs-modal-foot > button:hover { color: var(--text); background: var(--surface); }
 .docs-modal-foot > button.primary { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
 .docs-modal-foot > button:disabled { opacity: 0.4; cursor: default; }
@@ -1655,7 +1871,7 @@ onBeforeUnmount(() => {
 @keyframes docs-wave { 0%, 100% { height: 6px; opacity: 0.35; } 50% { height: 16px; opacity: 1; } }
 @keyframes docs-blink { 50% { opacity: 0; } }
 @media (max-width: 1240px) and (min-width: 921px) {
-  .docs-body { grid-template-columns: 224px minmax(0, 1fr) 286px; padding-left: 8px; padding-right: 8px; }
+  .docs-body { grid-template-columns: var(--split-l, 224px) 10px minmax(0, 1fr) 10px var(--split-r, 288px); padding-left: 8px; padding-right: 8px; }
   .docs-top-metrics { display: none; }
   .docs-paper { padding: 28px 36px 24px 54px; }
   .docs-paper-title { font-size: 27px; }
@@ -1670,7 +1886,7 @@ onBeforeUnmount(() => {
   .docs-back { width: 28px; height: 28px; }
   .docs-title-group { flex: 1; }
   .docs-title-group h1 { max-width: 48vw; font-size: 13px; }
-  .docs-eyebrow { font-size: 7px; letter-spacing: 0.09em; }
+  .docs-eyebrow { font-size: 10px; letter-spacing: 0.09em; }
   .docs-top-metrics { display: none; }
   .docs-save-state { display: none; }
   .docs-top-actions { gap: 3px; }
@@ -1683,7 +1899,7 @@ onBeforeUnmount(() => {
     gap: 3px;
     padding: 5px 8px 0;
     border-bottom: 1px solid var(--border-soft);
-    background: #151616;
+    background: var(--panel);
   }
   .docs-mobile-nav button {
     height: 33px;
@@ -1696,8 +1912,8 @@ onBeforeUnmount(() => {
     color: var(--faint);
     font-size: 10px;
   }
-  .docs-mobile-nav button span { font: 7px/1 Consolas, "Courier New", monospace; }
-  .docs-mobile-nav button small { color: #535353; font: 8px/1 Consolas, "Courier New", monospace; }
+  .docs-mobile-nav button span { font: 10px/1 Consolas, "Courier New", monospace; }
+  .docs-mobile-nav button small { color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; }
   .docs-mobile-nav button.active { border-color: var(--border); background: var(--surface); color: var(--text); }
   .docs-body { display: block; padding: 7px 7px calc(var(--dock-h) + 8px); overflow: hidden; }
   .docs-register,
@@ -1714,7 +1930,7 @@ onBeforeUnmount(() => {
   .docs-paper::before { background: radial-gradient(circle at 15% 22%, rgba(111, 91, 57, 0.04), transparent 30%); }
   .docs-paper-title { margin-top: 19px; font-size: 24px; }
   .docs-paper-content { min-height: 420px; font-size: 14px; line-height: 1.95; }
-  .docs-paper-meta { font-size: 7px; }
+  .docs-paper-meta { font-size: 10px; }
   .docs-paper-meta span:first-child { max-width: 54%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .docs-editor-status { gap: 8px; height: 28px; padding: 0 8px; }
   .docs-editor-status span:nth-of-type(2) { display: none; }
@@ -1736,7 +1952,7 @@ onBeforeUnmount(() => {
   .docs-icon-btn:nth-of-type(1) { display: none; }
   .docs-paper { padding: 24px 15px 22px 31px; }
   .docs-paper-title { font-size: 22px; }
-  .docs-paper-head { font-size: 7px; }
+  .docs-paper-head { font-size: 10px; }
   .docs-paper-head span:last-child { display: none; }
   .docs-paper-content { min-height: 390px; font-size: 13px; }
   .docs-editor-caption .docs-kicker { max-width: 57vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

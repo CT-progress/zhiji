@@ -59,6 +59,9 @@ class TaskRepository:
         priority: int = 0,
         task_id: str | None = None,
         user_id: str | None = None,
+        scheduled_at: datetime | None = None,
+        parent_id: str | None = None,
+        dedupe_key: str | None = None,
     ) -> TaskRow:
         row = TaskRow(
             id=task_id or str(uuid4()),
@@ -68,10 +71,20 @@ class TaskRepository:
             status=TaskStatus.PENDING.value,
             priority=priority,
             payload_json=json.dumps(payload or {}, ensure_ascii=False),
+            scheduled_at=scheduled_at,
+            parent_id=parent_id,
+            dedupe_key=dedupe_key,
         )
         self.session.add(row)
         self.session.flush()
         return row
+
+    def find_by_dedupe_key(self, dedupe_key: str) -> TaskRow | None:
+        """按幂等键查任务；用于重复触发时直接复用已有任务。"""
+
+        return self.session.scalars(
+            select(TaskRow).where(TaskRow.dedupe_key == dedupe_key)
+        ).first()
 
     def find(self, task_id: str, *, user_id: UserScope = ANY_USER) -> TaskRow | None:
         stmt = select(TaskRow).where(TaskRow.id == task_id)
@@ -153,6 +166,26 @@ class TaskRepository:
             row.finished_at = now
         self.session.flush()
         return row
+
+    def requeue(self, task_id: str, *, reason: str = "manual") -> TaskRow:
+        """把任意状态的任务重新放回待执行队列。
+
+        仅供人工重跑使用：绕过状态机把任务复位为 ``PENDING``，并清空进度、
+        错误与结果，让 worker 下一轮重新认领。
+        """
+
+        del reason
+        row = self.get(task_id)
+        row.status = TaskStatus.PENDING.value
+        row.error = ""
+        row.result_json = None
+        row.progress = 0
+        row.started_at = None
+        row.finished_at = None
+        row.updated_at = datetime.now(UTC)
+        self.session.flush()
+        return row
+
 
     def update_progress(self, task_id: str, progress: int) -> TaskRow:
         """只更新运行中任务的进度，不改变状态。"""

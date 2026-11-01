@@ -6,9 +6,17 @@ import {
   PanelRightOpen, Pencil, Plus, Quote, Search, Send, Sparkles, Trash2, Upload, X,
 } from 'lucide-vue-next'
 import { api, streamSSE } from '../lib/api.js'
+import { useSplit } from '../lib/useSplit.js'
 import { useUiStore } from '../stores/ui.js'
 
 const ui = useUiStore()
+
+const {
+  style: splitStyle,
+  startDrag: startSplitDrag,
+  reset: resetSplit,
+  nudge: nudgeSplit,
+} = useSplit('knowledge', { left: 248, right: 320, minLeft: 190, maxLeft: 360, minRight: 260, maxRight: 480 })
 const libraries = ref([])
 const documents = ref([])
 const stats = ref({ libraries: 0, documents: 0, chunks: 0, characters: 0 })
@@ -51,7 +59,7 @@ const askError = ref('')
 let libraryDeleteTimer = null
 let documentDeleteTimer = null
 
-const allowedExtensions = new Set(['txt', 'md', 'markdown', 'csv', 'json', 'html', 'htm'])
+const allowedExtensions = new Set(['txt', 'md', 'markdown', 'csv', 'json', 'html', 'htm', 'pdf', 'docx', 'xlsx', 'pptx', 'rtf', 'odt'])
 const libraryColors = ['accent', 'info', 'warn', 'danger']
 
 const activeLibrary = computed(
@@ -117,13 +125,18 @@ function fileKind(filename) {
   if (extension === 'md' || extension === 'markdown') return 'MD'
   if (extension === 'json') return 'JSON'
   if (extension === 'csv') return 'CSV'
+  if (extension === 'pdf') return 'PDF'
+  if (extension === 'docx') return 'DOCX'
+  if (extension === 'xlsx') return 'XLSX'
+  if (extension === 'pptx') return 'PPTX'
+  if (extension === 'rtf') return 'RTF'
+  if (extension === 'odt') return 'ODT'
   return 'TXT'
 }
 
 function libraryColor(color) {
   return ['accent', 'info', 'warn', 'danger'].includes(color) ? color : 'accent'
 }
-
 function showError(error) {
   ui.showToast(error?.message || String(error || '操作失败'))
 }
@@ -456,9 +469,9 @@ async function importFiles(fileList) {
   }
   const files = Array.from(fileList || [])
   if (!files.length) return
-  const supported = files.filter((file) => allowedExtensions.has(extensionOf(file.name)))
+  const binaryExtensions = new Set(['pdf', 'docx', 'xlsx', 'pptx', 'rtf', 'odt'])
   if (!supported.length) {
-    ui.showToast('当前支持 TXT、Markdown、CSV、JSON 与 HTML')
+    ui.showToast('当前支持 TXT、Markdown、CSV、JSON、HTML、PDF 与 Office 文档')
     return
   }
   const skipped = files.length - supported.length
@@ -471,9 +484,23 @@ async function importFiles(fileList) {
       const file = supported[index]
       importLabel.value = `正在解析 ${index + 1}/${supported.length} · ${file.name}`
       try {
+      const extension = extensionOf(file.name)
+      let data
+      if (binaryExtensions.has(extension)) {
+        const response = await fetch(
+          `/api/knowledge/libraries/${encodeURIComponent(selectedLibraryId.value)}/files?filename=${encodeURIComponent(file.name)}`,
+          { method: 'POST', body: file },
+        )
+        if (!response.ok) {
+          const errData = await response.json().catch(() => ({}))
+          const detail = errData.detail || errData.error || {}
+          throw new Error(detail.message || detail.title || errData.detail || '导入失败')
+        }
+        data = await response.json()
+      } else {
         const content = await file.text()
         if (!content.trim()) throw new Error('文件内容为空')
-        const data = await api(
+        data = await api(
           `/api/knowledge/libraries/${encodeURIComponent(selectedLibraryId.value)}/documents`,
           {
             method: 'POST',
@@ -485,6 +512,7 @@ async function importFiles(fileList) {
             }),
           },
         )
+      }
         documents.value = [
           data.document,
           ...documents.value.filter((item) => item.id !== data.document.id),
@@ -751,7 +779,7 @@ onBeforeUnmount(() => {
       </button>
     </nav>
 
-    <div class="kb-ws-body" :class="{ 'rail-collapsed': railCollapsed }">
+    <div class="kb-ws-body" :class="{ 'rail-collapsed': railCollapsed }" :style="splitStyle">
       <aside class="kb-library-pane">
         <div class="kb-pane-heading">
           <div>
@@ -863,7 +891,18 @@ onBeforeUnmount(() => {
         </footer>
       </aside>
 
+            <button
+        class="split-grip"
+        type="button"
+        aria-label="拖动调整左栏宽度"
+        @pointerdown="startSplitDrag('left', $event)"
+        @dblclick="resetSplit()"
+        @keydown.left.prevent="nudgeSplit('left', -16)"
+        @keydown.right.prevent="nudgeSplit('left', 16)"
+      ><span></span></button>
+
       <main class="kb-reader-pane">
+
         <div v-if="readLoading" class="kb-reader-state"><LoaderCircle class="spin" :size="22" /><span>正在展开资料</span></div>
         <div v-else-if="readError" class="kb-reader-state error"><X :size="20" /><span>{{ readError }}</span><button type="button" @click="loadDocument({ id: selectedDocId })">重试</button></div>
         <div v-else-if="!activeDocument" class="kb-reader-state empty">
@@ -947,6 +986,16 @@ onBeforeUnmount(() => {
           </footer>
         </template>
       </main>
+
+            <button
+      class="split-grip"
+      type="button"
+      aria-label="拖动调整右栏宽度"
+      @pointerdown="startSplitDrag('right', $event)"
+      @dblclick="resetSplit()"
+      @keydown.left.prevent="nudgeSplit('right', 16)"
+      @keydown.right.prevent="nudgeSplit('right', -16)"
+      ><span></span></button>
 
       <aside class="kb-rail" :class="{ collapsed: railCollapsed }">
         <div class="kb-rail-head">

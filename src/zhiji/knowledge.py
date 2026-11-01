@@ -74,6 +74,20 @@ def normalize_text(value: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+
+def extract_binary_document(filename: str, data: bytes) -> tuple[str, str]:
+    """PDF / Office 等二进制文档 → (规范化文本, 扩展名)。
+
+    解析逻辑在 ``zhiji.docparse``（纯 Python 解析器，PDF / DOCX / XLSX / PPTX /
+    RTF / ODT）；这里延迟导入，避免与 docparse 顶层的 knowledge 导入形成环。
+    """
+
+    from zhiji.docparse import parse_binary_document  # 延迟导入避免循环依赖
+
+    parsed = parse_binary_document(filename, data)
+    if len(parsed.text) > MAX_IMPORT_CHARS:
+        raise KnowledgeImportError("资料过大，单个文件请控制在 200 万字符以内")
+    return parsed.text, parsed.extension
 def extract_document_text(filename: str, content: str) -> tuple[str, str]:
     """返回 ``(规范化文本, 扩展名)``，当前只接受可本地解析的文本格式。"""
 
@@ -82,7 +96,7 @@ def extract_document_text(filename: str, content: str) -> tuple[str, str]:
     extension = PurePath(filename).suffix.lower()
     if extension in BINARY_EXTENSIONS:
         raise KnowledgeImportError(
-            "当前版本先支持 TXT、Markdown、CSV、JSON 与 HTML；PDF / Office 解析将在后续接入"
+        "PDF / Office 等二进制文档请通过文件上传接口导入"
         )
     if extension not in TEXT_EXTENSIONS:
         supported = "、".join(sorted(TEXT_EXTENSIONS))

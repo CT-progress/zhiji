@@ -414,3 +414,103 @@ def test_upload_size_limit_is_enforced(
         )
         assert response.status_code == 413
         assert "上传上限" in response.json()["detail"]
+
+
+
+
+def _wait_media_batch(client, token, batch_id, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        response = client.get(f"/api/media/batches/{batch_id}", headers=_headers(token))
+        assert response.status_code == 200, response.text
+        summary = response.json()["summary"]
+        if summary["total"] and summary["succeeded"] + summary["failed"] + summary["cancelled"] == summary["total"]:
+            return response.json()
+        time.sleep(0.05)
+    raise AssertionError("media batch did not finish in time")
+
+
+def test_image_filters_rotate_grayscale_resize(client: TestClient, tmp_path: Path) -> None:
+    _, token = _register_and_login(client, "alice")
+    headers = _headers(token)
+    media = upload(client, token, "photo.png", PNG_BYTES, title="正方形照片")
+    media_id = media["id"]
+
+    rotate = create_task(client, token, media_id, action="rotate", degrees=90)
+    snapshot = wait_task(client, token, media_id, rotate["id"])
+    assert snapshot["tasks"][0]["status"] == "succeeded"
+    rotated = next(item for item in snapshot["artifacts"] if item["kind"] == "image")
+    assert rotated["filename"].endswith("-旋转.png")
+    assert client.get(rotated["file_url"], headers=headers).status_code == 200
+
+    grayscale = create_task(client, token, media_id, action="grayscale")
+    snapshot = wait_task(client, token, media_id, grayscale["id"])
+    assert snapshot["tasks"][0]["status"] == "succeeded"
+    gray = next(item for item in snapshot["artifacts"] if item["kind"] == "image")
+    assert gray["filename"].endswith("-灰度.png")
+
+    resize = create_task(client, token, media_id, action="resize", width=64, height=32)
+    snapshot = wait_task(client, token, media_id, resize["id"])
+    assert snapshot["tasks"][0]["status"] == "succeeded"
+    scaled = next(item for item in snapshot["artifacts"] if item["kind"] == "image")
+    assert scaled["filename"].endswith("-缩放.png")
+
+    bad_resize = client.post(
+        f"/api/media/{media_id}/tasks",
+        headers=headers,
+        json={"action": "resize"},
+    )
+    assert bad_resize.status_code == 400
+
+
+def test_media_batch_transcode_and_retry(client: TestClient, tmp_path: Path) -> None:
+    _, token = _register_and_login(client, "alice")
+    headers = _headers(token)
+    videos = []
+    for index in range(2):
+        path = make_video(tmp_path / f"batch-{index}.mp4", duration=0.5)
+        media = upload(client, token, path.name, path.read_bytes(), title=f"批量视频{index}")
+        videos.append(media)
+
+    created = client.post(
+        "/api/media/batch",
+        headers=headers,
+        json={"media_ids": [item["id"] for item in videos], "action": "transcode"},
+    )
+    assert created.status_code == 200, created.text
+    batch_id = created.json()["batch_id"]
+    assert created.json()["summary"]["total"] == 2
+    assert len(created.json()["tasks"]) == 2
+
+    result = _wait_media_batch(client, token, batch_id)
+    assert result["summary"]["succeeded"] == 2
+    assert result["summary"]["failed"] == 0
+    for task in result["tasks"]:
+        assert task["status"] == "succeeded"
+
+    retried = client.post(f"/api/media/batches/{batch_id}/run", headers=headers)
+    assert retried.status_code == 200
+    assert retried.json()["count"] == 0
+
+
+def test_media_batch_validation(client: TestClient, tmp_path: Path) -> None:
+    _, token = _register_and_login(client, "alice")
+    headers = _headers(token)
+    wav = make_wav(tmp_path / "batch.wav", duration=0.5)
+    media = upload(client, token, wav.name, wav.read_bytes())
+
+    empty = client.post(
+        "/api/media/batch", headers=headers, json={"media_ids": [], "action": "transcode"}
+    )
+    assert empty.status_code == 400
+
+    bad_action = client.post(
+        "/api/media/batch",
+        headers=headers,
+        json={"media_ids": [media["id"]], "action": "rotate"},
+    )
+    assert bad_action.status_code == 400
+    assert "图片素材" in bad_action.json()["detail"]
+
+    missing = client.get("/api/media/batches/unknown", headers=headers)
+    assert missing.status_code == 404

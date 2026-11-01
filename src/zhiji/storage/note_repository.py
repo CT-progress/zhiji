@@ -16,6 +16,16 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
 
 
+def _iso_utc(value: datetime | None) -> str | None:
+    """提醒时间统一带时区输出，前端才能正确换算成本地时间。"""
+
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC).isoformat()
+    return value.astimezone(UTC).isoformat()
+
+
 def note_to_dict(row: NoteRow) -> dict:
     return {
         "id": row.id,
@@ -23,6 +33,9 @@ def note_to_dict(row: NoteRow) -> dict:
         "content": row.content,
         "tags": row.tags,
         "pinned": row.pinned,
+        "remind_at": _iso_utc(row.remind_at),
+        "recurrence": row.recurrence,
+        "habit_key": row.habit_key,
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
     }
@@ -36,10 +49,11 @@ def todo_to_dict(row: TodoRow) -> dict:
         "priority": row.priority,
         "due_date": _iso(row.due_date),
         "note_id": row.note_id,
+        "remind_at": _iso_utc(row.remind_at),
+        "recurrence": row.recurrence,
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
     }
-
 
 
 class NoteRepository:
@@ -53,6 +67,8 @@ class NoteRepository:
         *,
         q: str | None = None,
         tag: str | None = None,
+        habit_key: str | None = None,
+        include_habits: bool = False,
         limit: int = 100,
         offset: int = 0,
         user_id: UserScope = ANY_USER,
@@ -64,6 +80,11 @@ class NoteRepository:
             stmt = stmt.where(NoteRow.user_id.is_(None))
         elif user_id is not ANY_USER:
             stmt = stmt.where(NoteRow.user_id == user_id)
+        # 习惯打卡也是笔记行，默认不混进笔记列表，避免每日打卡淹没真实笔记。
+        if habit_key:
+            stmt = stmt.where(NoteRow.habit_key == habit_key)
+        elif not include_habits:
+            stmt = stmt.where(NoteRow.habit_key.is_(None))
         if q:
             stmt = stmt.where(NoteRow.title.contains(q) | NoteRow.content.contains(q))
         if tag:
@@ -86,6 +107,9 @@ class NoteRepository:
         content: str = "",
         tags: str = "",
         pinned: bool = False,
+        remind_at: datetime | None = None,
+        recurrence: str | None = None,
+        habit_key: str | None = None,
         user_id: str | None = None,
     ) -> NoteRow:
         row = NoteRow(
@@ -95,6 +119,9 @@ class NoteRepository:
             content=content,
             tags=tags,
             pinned=pinned,
+            remind_at=remind_at,
+            recurrence=recurrence,
+            habit_key=habit_key,
         )
         self.session.add(row)
         self.session.flush()
@@ -108,6 +135,10 @@ class NoteRepository:
             return None
         for key in ("title", "content", "tags", "pinned"):
             if key in fields and fields[key] is not None:
+                setattr(row, key, fields[key])
+        # 提醒时间与重复规则允许显式传 null 清空。
+        for key in ("remind_at", "recurrence"):
+            if key in fields:
                 setattr(row, key, fields[key])
         row.updated_at = datetime.now(UTC)
         self.session.flush()
@@ -166,6 +197,8 @@ class TodoRepository:
         priority: int = 0,
         due_date: datetime | None = None,
         note_id: str | None = None,
+        remind_at: datetime | None = None,
+        recurrence: str | None = None,
         user_id: str | None = None,
     ) -> TodoRow:
         row = TodoRow(
@@ -176,6 +209,8 @@ class TodoRepository:
             priority=priority,
             due_date=due_date,
             note_id=note_id,
+            remind_at=remind_at,
+            recurrence=recurrence,
         )
         self.session.add(row)
         self.session.flush()
@@ -190,8 +225,8 @@ class TodoRepository:
         for key in ("title", "done", "priority"):
             if key in fields and fields[key] is not None:
                 setattr(row, key, fields[key])
-        # 截止日期与关联笔记允许显式传 null 清空。
-        for key in ("due_date", "note_id"):
+        # 截止日期、关联笔记、提醒时间与重复规则允许显式传 null 清空。
+        for key in ("due_date", "note_id", "remind_at", "recurrence"):
             if key in fields:
                 setattr(row, key, fields[key])
         row.updated_at = datetime.now(UTC)

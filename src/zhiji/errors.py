@@ -4,14 +4,28 @@ from __future__ import annotations
 
 
 class ZhijiError(Exception):
-    """项目基础异常，携带稳定错误码。"""
+    """项目基础异常，携带稳定错误码。
+
+    ``code`` 默认取类属性；需要区分同一异常族下的具体失败原因时（例如
+    ``LLMError`` 的 ``TOOL_UNSUPPORTED``）可按实例覆盖，避免为每种细分原因
+    都新建一个子类。
+    """
 
     code = "INTERNAL"
 
-    def __init__(self, message: str, *, platform: str | None = None, hint: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        platform: str | None = None,
+        hint: str | None = None,
+        code: str | None = None,
+    ) -> None:
         self.message = message
         self.platform = platform
         self.hint = hint
+        if code:
+            self.code = code
         super().__init__(message)
 
 

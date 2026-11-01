@@ -22,27 +22,57 @@ but they are not acceptance targets.
 
 ## Color
 
-Keep dark + green brand identity. Avoid single-hue monopoly by adding cool-neutral background layers and an info-blue secondary accent.
+Keep dark + green brand identity. 表面按「桌面隐喻」分层：容器必须比卡片更深，卡片才浮得起来。三强调色只做语义编码，不做装饰。
+
+**表面阶梯（由深到浅）**
 
 | Token | Value | Usage |
 |---|---|---|
-| --bg | #1a1a1a | main background, slightly deeper for layering |
-| --panel | #161616 | card/panel base |
-| --sidebar | #121212 | nav rail and inner sidebar |
-| --surface | #222222 | interactive surface (cards, rows) |
-| --surface-2 | #2c2c2c | hover surface, secondary buttons |
-| --input | #262626 | input field base |
-| --border | #333333 | dividers, borders |
-| --text | #e8e8ea | primary text |
-| --muted | #9a9a9e | secondary text, labels |
-| --accent | #10a37f | primary action color (brand green) |
-| --accent-hover | #14b890 | accent hover |
-| --accent-soft | rgba(16,163,127,0.14) | accent background (selected state) |
-| --info | #5b8def | info-state blue (secondary, adds hue variety) |
-| --danger | #ef4444 | error/delete |
-| --warn | #f59e0b | warning |
+| --stage | #050506 | 画布 / 舞台最深层（媒体预览底） |
+| --bg | #08090B | 页面底 |
+| --sidebar | #0B0C0E | 导航轨、内层侧栏、待办轨道 |
+| --panel | #121417 | 卡片 / 面板基色 |
+| --input | #16181C | 输入控件底（配合 inset 内凹） |
+| --surface | #181A1E | 交互表面、hover 态 |
+| --surface-2 | #1F2227 | 二级悬浮、自绘下拉面板 |
+| --border-soft | #1C1F24 | 弱分隔线 |
+| --border | #2A2D33 | 常规边框 |
+| --line-strong | rgba(255,255,255,0.12) | 需要显形的浮层边界 |
 
-Ban: purple gradients, glassmorphism, AI-default purple-blue gradients, single-hue monopoly.
+**文字三级**
+
+| Token | Value | Usage |
+|---|---|---|
+| --text | #F2F3F4 | 主文字 |
+| --muted | #A6ABB2 | 次文字、标签 |
+| --faint | #767C85 | 弱化元信息 |
+
+**三色语义**
+
+| Token | Value | 语义 | 用在哪 |
+|---|---|---|---|
+| --accent | #37B394 | 主操作 / 进行中 | 主按钮、激活态、焦点环、品牌 |
+| --gold | #E8B24B | 待处理 / 排队 | 待办未完成、队列、保存中 |
+| --ember | #DE7040 | 需关注 / 逾期 | 逾期、重试中、需人工介入 |
+| --info | #5b8def | 中性信息 | 提示、非状态性标注 |
+| --danger | #ef4444 | 真正的错误 | 失败、删除 |
+| --warn | = var(--gold) | 兼容别名 | 沿用旧变量名，自动跟随 gold |
+
+Ban: purple gradients, glassmorphism, AI-default purple-blue gradients, single-hue monopoly, **decorative use of gold/ember**（三色必须承载状态语义）。
+
+## Elevation & Motion
+
+| Token | Value | Usage |
+|---|---|---|
+| --hi-edge | inset 0 1px 0 rgba(255,255,255,0.05) | 卡片顶部内高光 |
+| --elev-1 | 0 1px 2px rgba(0,0,0,0.45) | 静置面板 |
+| --elev-2 | 0 8px 24px -12px rgba(0,0,0,0.9), 0 2px 6px rgba(0,0,0,0.45) | hover / 抬升 |
+| --elev-3 | 0 24px 60px -30px rgba(0,0,0,0.85), 0 2px 8px rgba(0,0,0,0.35) | 浮层、下拉、弹窗 |
+| --btn-hi | inset 0 1px 0 rgba(255,255,255,0.10) | 按钮凸起高光 |
+| --ease | cubic-bezier(0.16,1,0.3,1) | 全站统一缓动 |
+| --t-fast / --t-norm / --t-slow | 0.14s / 0.22s / 0.34s + --ease | 三档时长 |
+
+规则：**凸起用「渐变 + 内高光 + 外投影」，凹陷用「inset 阴影」**。两者必须成对出现，否则立体感不成立。
 
 ## Typography Scale
 
@@ -74,13 +104,16 @@ Letter-spacing: 0. No negative tracking.
 
 ## Radius
 
-All radii capped at 8px. No 12px/14px/16px rounded cards.
+圆角分三档：微件 4/6，卡片 8/12，大面板 16。窄栏（<250px）内的卡片封顶 12px，避免显胖。
 
 | Token | Value | Usage |
 |---|---|---|
+| --r-2xs | 3px | 进度条、微标签 |
 | --r-xs | 4px | inline code, badges |
 | --r-sm | 6px | small buttons, icon buttons |
-| --r-md | 8px | cards, inputs, composer, avatar |
+| --r-md | 8px | inputs, 控件、次级卡片 |
+| --r-lg | 12px | 工作区面板、浮层 |
+| --r-xl | 16px | bento 瓦片、首页大卡 |
 
 ## Layout Constants
 
@@ -89,7 +122,7 @@ All radii capped at 8px. No 12px/14px/16px rounded cards.
 | --content-max | 820px |
 | --topbar-h   | 52px |
 | --drawer-w   | 280px |
-| --dock-h     | 56px |
+| --dock-h     | 64px |
 
 ## Shell Architecture (Phase B · Direction 1)
 
@@ -317,3 +350,35 @@ Playwright + Edge（1280×800 / 390×844）截图验收，均通过：
 - **数据隔离**：素材、产物、任务与文件路径均按用户作用域隔离；删除素材会级联清理产物记录和存储目录。
 - **清理结果**：本轮 3 个测试素材与 3 个测试产物已删除，临时 `.media-smoke` 文件已移除，媒体统计恢复为空。
 - **服务**：最新代码由 FastAPI 在 `http://127.0.0.1:8000` 托管。
+
+## P4 验收记录（2026-11-01 · Kestrel 视觉换血）
+
+参考对象：Kestrel Dashboard（暗色分类看板）。**只迁移视觉语言，不迁移布局范式与技术栈**——保留 Vue 3 + 单文件 CSS，保留顶栏 + dock + 全屏三栏，保留 14px 操作台密度。
+
+### 决策记录
+- **技术栈**：不上 React + Tailwind。现有 token 体系完整，换 `:root` 一处全站生效，无需重写组件。
+- **强调色**：三色全上，但只做语义分层（teal 主操作 / gold 待处理 / ember 需关注），禁止装饰性使用。`--warn` 并入 gold，`--danger` 只留给真正的错误。
+- **密度**：保持 14px 基准与现有行高，不采用参考稿的 15px + 大留白 + 50px 标题。
+- **布局**：保持 topbar + dock，不引入 240px 常驻侧栏。
+
+### 实施内容
+1. **表面阶梯重排**：`stage #050506 → bg #08090B → sidebar #0B0C0E → panel #121417 → input #16181C → surface #181A1E → surface-2 #1F2227`。底色较 P2.6 再压深 6 个亮度单位，卡片与桌面差值拉大。
+2. **主色迁移**：`#10a37f → #37B394`，全量替换 52 处 `rgba(16,163,127)` 硬编码（`style.css` 47 处 + `DocsWorkspace.vue` + `AppSelect.vue`），零残留。
+3. **三色语义落地**：`--gold #E8B24B`、`--ember #DE7040` 新增；`--warn` 改为 gold 别名；原 `#f59e0b` 4 处同步替换；优先级 dot 由「蓝/金/灰」改为「金/中性/灰」亮度梯度。
+4. **高度体系**：阴影改双段式（近距硬影 + 远距软影），`--elev-2` 用于 hover 抬升，`--elev-3` 用于浮层。
+5. **缓动统一**：`--ease: cubic-bezier(0.16,1,0.3,1)`，三档时长 0.14/0.22/0.34s 全部挂载该曲线。
+6. **圆角分层**：新增 `--r-xl 16px` 给 bento 瓦片，工作区面板保持 12px。
+7. **凸凹成对**：面板 = 顶光渐变 + `--hi-edge` + `--elev-1`；输入控件 = `inset 0 1px 3px rgba(0,0,0,0.5)` 内凹；两者互为参照才成立体感。
+8. **收束细节**：顶栏底部 1px 渐变描边（teal→gold→透明）；dock 激活项内描边；`media-canvas` 压到 `--stage`；滚动条适配新底色；`:focus-visible` 统一 teal 环。
+
+### 验收结果
+- `npm run build`：1592 modules，CSS **161.89 kB**，JS 285.35 kB。
+- Token 断言：`--bg #08090B` / `--panel #121417` / `--accent #37B394` / `--gold #E8B24B` / `--ember #DE7040` / `--warn = gold` / `--ease cubic-bezier(.16,1,.3,1)` / `--r-xl 16px` 全部生效。
+- 立体感断言：bento 瓦片 `border-radius 16px` + 内高光 + `elev-1`；工作区面板 12px + 顶光；待办条目 `rgb(18,20,23)`；输入框 `inset` 阴影。
+- 浮层：下拉面板 `border-radius 12px`、`shadow 0 24px 60px -30px`、底色 `rgb(32,36,42)`。
+- 四工作区布局回归：notes `236/10/644/10/348`、knowledge `248/10/660/10/320`、docs `248/10/668/10/320`、media `248/10/668/10/320`，拖拽全部生效，`overflowX = 0`。
+- 控制台零报错。
+
+### 未做（有意）
+- 参考稿的 240px 常驻侧栏、50px 级 h1、gap 26 松留白：与操作台定位冲突，会砍掉约 1/3 可视行数。
+- 首页 hero + points 条结构：仅取 1px 渐变描边手法，不做整块 hero。
