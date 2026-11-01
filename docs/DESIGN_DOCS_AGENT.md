@@ -129,10 +129,10 @@ class ToolCall(BaseModel):
 class LLMReply(BaseModel):
     """一次非流式（或流式收尾）模型回复的统一形状。"""
 
-    content: str = ""
+    content: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
     usage_total: int = 0
-    finish_reason: str = ""
+    finish_reason: str | None = None
 
     def as_message(self) -> dict[str, Any]:
         """转成可回填 messages 的 assistant 消息；tool_calls 必须原样保留。"""
@@ -230,13 +230,24 @@ class LLMClient:
         tool_choice: Literal["auto", "none"] = "auto",
         temperature: float = 0.3,
         max_tokens: int = 8000,
-    ) -> Iterable[str | LLMReply]:
-        """带工具的流式补全：先吐 ``str`` 文本增量，最后一个元素是 ``LLMReply``。
+    ) -> Iterator[dict[str, Any]]:
+        """带工具的流式补全，产出**事件 dict**（已实现，以此为准）：
 
-        沿用现有 ``started`` 语义：一旦吐过内容就不再重试，避免重复输出。
+        - ``{"type": "delta", "content": str}``  文本增量，可多次
+        - ``{"type": "done", "reply": LLMReply}`` 流结束时一次性给出拼装好的 reply
+
+        沿用现有 ``started`` 语义：一旦吐过内容**或收到任何工具分片**就不再重试，
+        避免重复输出与参数被喂两遍。
         """
         ...
 ```
+
+> **实现修订（2026-11-01，批次 1 落地后回写）**
+> 原设计写的是 `Iterable[str | LLMReply]`（先吐 str、最后一个是 reply），实现改为 `Iterator[dict]` 事件流——Runtime 不必用 `isinstance` 猜类型，且后续要加 `{"type": "usage"}` 之类事件时不用破坏契约。**批次 2 的 Runtime 按事件 dict 消费，不要按旧签名写。**
+> 同时 `LLMReply.content` / `finish_reason` 由 `str = ""` 改为 `str | None = None`：tool_calls 场景下 provider 返回的 content 就是 `null`，用 `""` 会让"无内容"与"空串"不可区分。
+>
+> **断流约定**：若流中途 HTTP 异常，`stream_with_tools` 直接抛 `LLMError`，**不会补发 `done` 事件**，已进 buffer 的工具分片随之丢弃。T10 的 SSE 层必须显式 `except` 并补一个 `final`/`error` 事件，否则前端会一直卡在 loading。
+
 
 `complete_with_tools` 收到 400 且 body 含 `tools`/`function` 关键词 → `raise LLMError("...", code="TOOL_UNSUPPORTED")`。`AgentRuntime` 捕获后降级为纯文本模式（在 system 末尾追加「你当前无法调用工具，请直接回答」）。**这条降级分支必须有测试**——用户会配各种中转模型。
 
@@ -982,7 +993,7 @@ function isReliable(blocks, pinned) {
 | ID | 标题 | 涉及文件 | 依赖 | 验收标准 |
 | --- | --- | --- | --- | --- |
 | T09 | 3 张表 + Agent Repository | `storage/tables.py`, `storage/agent_repository.py`, `storage/__init__.py` | — | `create_all()` 建表成功；旧库启动自动补表；`AgentRunRepository.create/get/update_state/finish` 有测试；`state_json` 可完整往返 |
-| T10 | SSE 工具函数抽取 + `agent_api.py` 五端点 | `web/sse.py`, `web/agent_api.py` | T08, T09 | `POST /api/agent/runs` 返回 `text/event-stream` 且首帧是 `run_start`；`/decision` 对非 `waiting_approval` 的 run 返回 409；`GET /runs/{id}` 返回 run+steps+invocations；`GET /config` 返回 `todo_chip` |
+| T10 | SSE 工具函数抽取 + `agent_api.py` 五端点 | `web/sse.py`, `web/agent_api.py` | T08, T09 | `POST /api/agent/runs` 返回 `text/event-stream` 且首帧是 `run_start`；`/decision` 对非 `waiting_approval` 的 run 返回 409；`GET /runs/{id}` 返回 run+steps+invocations；`GET /config` 返回 `todo_chip`；**`stream_with_tools` 抛 `LLMError` 时必须补 `error` 帧，不能让连接静默断掉** |
 | T11 | `app.py` 挂载 + 端到端 curl 冒烟 | `web/app.py`, `docs/system_design.md` 附 curl 清单 | T10 | 用真实模型 curl「这份文档讲了什么」→ 收到 `tool_call: read_document` + `final`；`GET /runs/{id}` 能回放同一轨迹；`pytest` 429 passed 不回归；`mypy` + `ruff` 零错误 |
 
 ### 批次 4：前端面板 + diff（浏览器可验证）

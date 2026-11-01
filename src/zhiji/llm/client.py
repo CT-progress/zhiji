@@ -20,8 +20,14 @@ _MAX_RETRIES = 3
 _BACKOFF_BASE_SECONDS = 0.5
 _RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504, 529}
 
-# 400 响应里出现这些词时，判定为「该模型/中转不支持工具调用」
-_TOOL_UNSUPPORTED_KEYWORDS = ("tool", "function", "unsupported")
+# 判定「该模型/中转不支持工具调用」需要**双条件**同时成立：
+#   1. body 里提到工具能力（tool / function）——否则只是别的参数写错了；
+#   2. body 里出现「不支持」的措辞。
+# 早期版本把裸的 "unsupported" 当作充分条件，导致
+# 「Unsupported value: 'temperature' ...」「unsupported model gpt-9」这类
+# 与工具无关的 400 被误判成 TOOL_UNSUPPORTED，Runtime 于是永久降级为纯文本模式。
+_TOOL_CONTEXT_KEYWORDS = ("tool", "function")
+_TOOL_UNSUPPORTED_PHRASES = ("not support", "unsupported", "does not support")
 
 # tool_choice 既可以是 "auto"/"none" 这类关键字，也可以是指定函数的对象
 ToolChoice = Literal["auto", "none"] | dict[str, Any] | None
@@ -40,10 +46,18 @@ def _sleep_backoff(attempt: int) -> None:
 
 
 def _looks_like_tool_unsupported(body: str) -> bool:
-    """400 响应体是否在抱怨 tools/function 不被支持。"""
+    """400 响应体是否在抱怨 tools/function 不被支持。
+
+    双条件判定：既要说的是工具（``tool`` / ``function``），又要表达了「不支持」。
+    少了前一半，任何 ``unsupported xxx`` 的报错都会被误认成「模型不支持工具调用」，
+    而这个误判会让 Runtime 永久降级为纯文本模式，真实错误被吞掉。
+    """
 
     lowered = body.lower()
-    return any(keyword in lowered for keyword in _TOOL_UNSUPPORTED_KEYWORDS)
+    mentions_tools = any(keyword in lowered for keyword in _TOOL_CONTEXT_KEYWORDS)
+    if not mentions_tools:
+        return False
+    return any(phrase in lowered for phrase in _TOOL_UNSUPPORTED_PHRASES)
 
 
 def _decode_arguments(raw: str) -> dict[str, Any]:
@@ -103,6 +117,45 @@ class LLMReply(BaseModel):
         return message
 
 
+def _merge_tool_name(accumulated: str, piece_name: str) -> str:
+    """合并 ``name`` 分片，兼容「分片下发」与「每片都发完整名字」两种 provider。
+
+    三条分支（顺序不能换）：
+
+    1. 来片与已累积值**完全相等**：provider 每片重复下发同一个名字，跳过，
+       否则会拼成 ``read_documentread_document``（Registry 查不到 → 整轮 run 失败）；
+    2. 来片以已累积值为**前缀且更长**：视为「累计下发」（如 ``search_`` →
+       ``search_notes``），直接替换成更完整的名字；
+    3. 其余情况：按真正的字符串分片累加（如 ``search_`` + ``notes``）。
+
+    ``arguments`` 不能套用这套逻辑，契约要求无条件累加。
+    """
+
+    if not accumulated:
+        return piece_name
+    if piece_name == accumulated:
+        return accumulated
+    if len(piece_name) > len(accumulated) and piece_name.startswith(accumulated):
+        return piece_name
+    return accumulated + piece_name
+
+
+def _stringify_arguments(piece_arguments: Any) -> str:
+    """把 ``arguments`` 分片规整成字符串。
+
+    OpenAI 契约里它是字符串分片，但少数 provider 直接回 JSON 对象/数组；
+    那种情况下必须 ``json.dumps`` 而不是 ``str()``——``str({"q": "x"})`` 得到的是
+    Python repr ``{'q': 'x'}``，既不是合法 JSON 还会降级成 ``_raw``。
+    与非流式路径 :func:`_parse_completion` 的处理保持一致。
+    """
+
+    if isinstance(piece_arguments, str):
+        return piece_arguments
+    if isinstance(piece_arguments, (dict, list)):
+        return _json.dumps(piece_arguments, ensure_ascii=False)
+    return str(piece_arguments)
+
+
 class ToolCallBuffer:
     """流式 tool_calls 增量累加器。
 
@@ -110,7 +163,8 @@ class ToolCallBuffer:
 
     1. ``arguments`` 是字符串分片，**禁止**逐片 ``json.loads``，只在 :meth:`finish` 时解析一次；
     2. ``id`` 只在首片出现，后续分片为 None，不能覆盖已有值；
-    3. ``name`` 也可能分片到达，必须累加；
+    3. ``name`` 既可能分片到达，也可能每片都带完整名字，合并规则见
+       :func:`_merge_tool_name`（无脑 ``+=`` 会拼重）；
     4. 并发多工具靠 ``delta.tool_calls[i].index`` 区分，不能靠列表位置
        （不同 provider 的 index 可能不连续，例如 0 和 2）。
     """
@@ -130,9 +184,10 @@ class ToolCallBuffer:
         if not isinstance(function, dict):
             return
         if function.get("name"):
-            slot["name"] += str(function["name"])
+            slot["name"] = _merge_tool_name(slot["name"], str(function["name"]))
         if function.get("arguments"):
-            slot["arguments"] += str(function["arguments"])
+            # arguments 无条件累加：契约就是字符串分片，去重会吞掉合法内容
+            slot["arguments"] += _stringify_arguments(function["arguments"])
 
     def finish(self) -> list[ToolCall]:
         """流结束（``[DONE]`` 或 iter 结束）时调用一次，拼装出完整调用列表。"""

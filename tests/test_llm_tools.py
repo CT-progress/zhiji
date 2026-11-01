@@ -13,7 +13,7 @@ from typing import Any, Self
 import httpx
 import pytest
 
-from zhiji.errors import LLMError
+from zhiji.errors import LLMError, error_response
 from zhiji.llm import client as client_module
 from zhiji.llm.client import LLMClient, LLMReply, ToolCall, ToolCallBuffer
 from zhiji.models import LLMModelConfig
@@ -875,3 +875,449 @@ def test_complete_retries_429(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert _client().complete([{"role": "user", "content": "hi"}]) == "ok"
     assert calls["n"] == 2
+
+
+# --------------------------------------------------------------------------- #
+# QA 独立验证：ToolCallBuffer 的 index / id / name / arguments 边界
+# --------------------------------------------------------------------------- #
+
+
+class _DisconnectingStream(_FakeStream):
+    """把给定行全部吐出后再抛读错误，模拟流中途断连。"""
+
+    def iter_lines(self) -> Any:
+        yield from self._lines
+        raise httpx.ReadError("stream interrupted")
+
+
+def test_buffer_handles_out_of_order_index() -> None:
+    """index 乱序到达（先 1 后 0），第二轮再交错：必须按 index 归位，不能按到达顺序。"""
+
+    buffer = ToolCallBuffer()
+    buffer.feed({"index": 1, "id": "call_b", "function": {"name": "second", "arguments": '{"b"'}})
+    buffer.feed({"index": 0, "id": "call_a", "function": {"name": "first", "arguments": '{"a"'}})
+    buffer.feed({"index": 1, "function": {"arguments": ": 2}"}})
+    buffer.feed({"index": 0, "function": {"arguments": ": 1}"}})
+
+    calls = buffer.finish()
+
+    # 输出按 index 升序稳定，不随到达顺序抖动
+    assert [call.id for call in calls] == ["call_a", "call_b"]
+    assert [call.name for call in calls] == ["first", "second"]
+    assert calls[0].arguments == {"a": 1}
+    assert calls[1].arguments == {"b": 2}
+
+
+def test_buffer_handles_non_contiguous_index() -> None:
+    """只有 index 0 和 2（缺 1）：不能塌进同一个槽，回填 id 也不能用列表位置。"""
+
+    buffer = ToolCallBuffer()
+    buffer.feed({"index": 0, "function": {"name": "first", "arguments": "{}"}})
+    buffer.feed({"index": 2, "function": {"name": "third", "arguments": "{}"}})
+
+    calls = buffer.finish()
+
+    assert [call.name for call in calls] == ["first", "third"]
+    assert [call.id for call in calls] == ["call_0", "call_2"]
+
+
+def test_buffer_accepts_id_arriving_in_middle_piece() -> None:
+    """id 不在首片而在中间片出现时，仍要收下（不能只在第一片取一次）。"""
+
+    buffer = ToolCallBuffer()
+    buffer.feed({"index": 0, "function": {"name": "f", "arguments": "{"}})
+    buffer.feed({"index": 0, "id": "call_late", "function": {"arguments": '"k": 1}'}})
+
+    call = buffer.finish()[0]
+
+    assert call.id == "call_late"
+    assert call.arguments == {"k": 1}
+
+
+def test_buffer_reassembles_json_split_inside_token() -> None:
+    """分片切在 JSON 的 token 中间，且分片数 > 5：必须累加后一次性解析。"""
+
+    raw = '{"path": "a.txt", "limit": 3, "q": "认知偏差"}'
+    pieces = [raw[start : start + 5] for start in range(0, len(raw), 5)]
+    assert len(pieces) > 5
+
+    buffer = ToolCallBuffer()
+    buffer.feed({"index": 0, "id": "call_a", "function": {"name": "read_document"}})
+    for piece in pieces:
+        buffer.feed({"index": 0, "function": {"arguments": piece}})
+
+    call = buffer.finish()[0]
+
+    assert call.arguments == {"path": "a.txt", "limit": 3, "q": "认知偏差"}
+    assert call.raw_arguments == raw
+
+
+def test_buffer_reassembles_json_split_inside_escape_sequence() -> None:
+    """最狠的一种切法：逐字符分片，转义序列 ``\\u8ba4`` 被切成 6 片。"""
+
+    raw = json.dumps({"q": "认知偏差"}, ensure_ascii=True)
+    assert "\\u8ba4" in raw
+
+    buffer = ToolCallBuffer()
+    buffer.feed({"index": 0, "id": "call_a", "function": {"name": "search_notes"}})
+    for char in raw:
+        buffer.feed({"index": 0, "function": {"arguments": char}})
+
+    call = buffer.finish()[0]
+
+    assert call.arguments == {"q": "认知偏差"}
+    assert call.raw_arguments == raw
+
+
+def test_buffer_empty_arguments_becomes_empty_object() -> None:
+    """无参工具（如 list_notes）：空串 / 纯空白都必须得到 {}，不能是 {"_raw": ""}。"""
+
+    buffer = ToolCallBuffer()
+    buffer.feed({"index": 0, "id": "call_a", "function": {"name": "list_notes", "arguments": ""}})
+    buffer.feed({"index": 0, "function": {"arguments": "   "}})
+
+    call = buffer.finish()[0]
+
+    assert call.arguments == {}
+    assert call.raw_arguments == "{}"
+
+
+def test_buffer_does_not_duplicate_repeated_name() -> None:
+    """部分 provider 每片都下发完整 name：不能拼成 ``read_documentread_document``。
+
+    名字一旦被拼重，工具在 Registry 里就查不到，整轮 run 直接失败。
+    """
+
+    buffer = ToolCallBuffer()
+    buffer.feed({"index": 0, "id": "call_a", "function": {"name": "read_document"}})
+    buffer.feed({"index": 0, "function": {"name": "read_document", "arguments": "{}"}})
+
+    assert buffer.finish()[0].name == "read_document"
+
+
+# --------------------------------------------------------------------------- #
+# QA 独立验证：stream_with_tools 的协议异常与断流
+# --------------------------------------------------------------------------- #
+
+
+def test_stream_with_tools_ignores_payload_after_done(monkeypatch: pytest.MonkeyPatch) -> None:
+    """[DONE] 之后还继续下发数据（不规范 provider）：必须停止解析，不能污染结果。"""
+
+    _install_stream(
+        monkeypatch,
+        _FakeStream(
+            [
+                _text_chunk("ok"),
+                _sse("[DONE]"),
+                _text_chunk("不该出现"),
+                _tool_chunk({"index": 0, "id": "late", "function": {"name": "f", "arguments": "{}"}}),
+            ]
+        ),
+    )
+
+    events = list(_client().stream_with_tools([{"role": "user", "content": "hi"}], tools=_TOOLS))
+
+    assert [event for event in events if event["type"] == "delta"] == [
+        {"type": "delta", "content": "ok"}
+    ]
+    reply = events[-1]["reply"]
+    assert reply.content == "ok"
+    assert reply.tool_calls == []
+
+
+@pytest.mark.parametrize("tool_calls", [None, []], ids=["null", "empty-list"])
+def test_stream_with_tools_tolerates_null_or_empty_tool_calls(
+    monkeypatch: pytest.MonkeyPatch, tool_calls: list[Any] | None
+) -> None:
+    """纯文本回复但 tool_calls 字段存在（null / 空数组）：不能当成工具调用。"""
+
+    _install_stream(
+        monkeypatch,
+        _FakeStream(
+            [
+                _sse({"choices": [{"delta": {"content": "hi", "tool_calls": tool_calls}}]}),
+                _sse("[DONE]"),
+            ]
+        ),
+    )
+
+    events = list(_client().stream_with_tools([{"role": "user", "content": "hi"}], tools=_TOOLS))
+
+    reply = events[-1]["reply"]
+    assert reply.content == "hi"
+    assert reply.tool_calls == []
+
+
+@pytest.mark.parametrize(
+    "extra", [{}, {"usage": None}, {"usage": {}}], ids=["absent", "null", "empty"]
+)
+def test_stream_with_tools_tolerates_missing_usage(
+    monkeypatch: pytest.MonkeyPatch, extra: dict[str, Any]
+) -> None:
+    """usage 缺失 / null / 空对象：usage_total 退化为 0，不能抛异常。"""
+
+    _install_stream(
+        monkeypatch,
+        _FakeStream([_sse({"choices": [{"delta": {"content": "hi"}}], **extra}), _sse("[DONE]")]),
+    )
+
+    events = list(_client().stream_with_tools([{"role": "user", "content": "hi"}], tools=_TOOLS))
+
+    assert events[-1]["reply"].usage_total == 0
+
+
+def test_stream_with_tools_disconnect_after_tool_fragment_does_not_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """收到工具分片后断连：不重试（否则参数被喂两遍），已吐的文本也不重复输出。"""
+
+    monkeypatch.setattr(client_module, "_sleep_backoff", lambda _attempt: None)
+    calls = {"n": 0}
+
+    def fake_stream(self, method, url, **kwargs):
+        calls["n"] += 1
+        return _DisconnectingStream(
+            [
+                _text_chunk("答"),
+                _tool_chunk(
+                    {"index": 0, "id": "call_a", "function": {"name": "f", "arguments": '{"a"'}}
+                ),
+            ]
+        )
+
+    monkeypatch.setattr(httpx.Client, "stream", fake_stream)
+
+    stream = _client().stream_with_tools([{"role": "user", "content": "x"}], tools=_TOOLS)
+    assert next(stream) == {"type": "delta", "content": "答"}
+    with pytest.raises(LLMError):
+        next(stream)
+    # 关键：只发了一次请求，已吐出的 "答" 不会被重放
+    assert calls["n"] == 1
+
+
+def test_stream_with_tools_empty_stream_still_emits_done(monkeypatch: pytest.MonkeyPatch) -> None:
+    """空流（只有一个 [DONE]）：仍要给出 done 事件，调用方不必处理 StopIteration。"""
+
+    _install_stream(monkeypatch, _FakeStream([_sse("[DONE]")]))
+
+    events = list(_client().stream_with_tools([{"role": "user", "content": "hi"}], tools=_TOOLS))
+
+    assert len(events) == 1
+    assert events[0]["type"] == "done"
+    assert events[0]["reply"].content is None
+    assert events[0]["reply"].tool_calls == []
+
+
+def test_stream_with_tools_retries_429_even_if_body_mentions_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """429 即使 body 里带 tools 字样也必须重试，不能被当成 TOOL_UNSUPPORTED。"""
+
+    monkeypatch.setattr(client_module, "_sleep_backoff", lambda _attempt: None)
+    seen = _install_stream(
+        monkeypatch,
+        _FakeStream([], status_code=429, body=b'{"error": "tools rate limit exceeded"}'),
+        _FakeStream([_text_chunk("ok"), _sse("[DONE]")]),
+    )
+
+    events = list(_client().stream_with_tools([{"role": "user", "content": "x"}], tools=_TOOLS))
+
+    assert events[-1]["reply"].content == "ok"
+    assert seen["n"] == 2
+
+
+# --------------------------------------------------------------------------- #
+# QA 独立验证：非流式响应字段异常 / 400 误判
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("tool_calls", [None, []], ids=["null", "empty-list"])
+def test_complete_with_tools_tolerates_null_or_empty_tool_calls(
+    monkeypatch: pytest.MonkeyPatch, tool_calls: list[Any] | None
+) -> None:
+    """非流式响应里 tool_calls 为 null / 空数组时，按纯文本处理。"""
+
+    _install_post(
+        monkeypatch,
+        httpx.Response(
+            200, json=_completion({"content": "hi", "tool_calls": tool_calls})
+        ),
+    )
+
+    reply = _client().complete_with_tools([{"role": "user", "content": "hi"}], tools=_TOOLS)
+
+    assert reply.content == "hi"
+    assert reply.tool_calls == []
+
+
+@pytest.mark.parametrize(
+    "extra", [{}, {"usage": None}, {"usage": {}}], ids=["absent", "null", "empty"]
+)
+def test_complete_with_tools_tolerates_missing_usage(
+    monkeypatch: pytest.MonkeyPatch, extra: dict[str, Any]
+) -> None:
+    """usage 缺失 / null / 空对象：usage_total 退化为 0。"""
+
+    _install_post(monkeypatch, httpx.Response(200, json=_completion({"content": "hi"}, **extra)))
+
+    reply = _client().complete_with_tools([{"role": "user", "content": "hi"}], tools=_TOOLS)
+
+    assert reply.usage_total == 0
+    assert reply.content == "hi"
+
+
+def test_complete_with_tools_degrades_only_broken_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """多个工具里只有一个 arguments 是坏 JSON：只降级那一个，其余照常解析。"""
+
+    _install_post(
+        monkeypatch,
+        httpx.Response(
+            200,
+            json=_completion(
+                {
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_a",
+                            "type": "function",
+                            "function": {"name": "search_notes", "arguments": '{"q": "甲"}'},
+                        },
+                        {
+                            "id": "call_b",
+                            "type": "function",
+                            "function": {"name": "read_document", "arguments": '{"id": '},
+                        },
+                        {
+                            "id": "call_c",
+                            "type": "function",
+                            "function": {"name": "list_notes", "arguments": "{}"},
+                        },
+                    ],
+                }
+            ),
+        ),
+    )
+
+    reply = _client().complete_with_tools([{"role": "user", "content": "hi"}], tools=_TOOLS)
+
+    assert [(call.name, call.arguments) for call in reply.tool_calls] == [
+        ("search_notes", {"q": "甲"}),
+        ("read_document", {"_raw": '{"id":'}),
+        ("list_notes", {}),
+    ]
+
+
+def test_complete_with_tools_400_unsupported_other_param_not_tool_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """400 只在抱怨 temperature 不支持时，不能被误判成 TOOL_UNSUPPORTED。
+
+    误判的代价很大：Runtime 会永久降级成纯文本模式，而这个模型其实支持工具。
+    """
+
+    monkeypatch.setattr(client_module, "_sleep_backoff", lambda _attempt: None)
+    body = (
+        '{"error": {"message": "Unsupported value: \'temperature\' does not support 0.3 '
+        'with this model."}}'
+    )
+    _install_post(monkeypatch, httpx.Response(400, text=body))
+
+    with pytest.raises(LLMError) as excinfo:
+        _client().complete_with_tools([{"role": "user", "content": "hi"}], tools=_TOOLS)
+
+    assert excinfo.value.code == "LLM_FAILED"
+
+
+def test_stream_with_tools_400_unsupported_other_param_not_tool_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """流式路径同一处判定：400 抱怨别的参数不支持时，不能报 TOOL_UNSUPPORTED。"""
+
+    monkeypatch.setattr(client_module, "_sleep_backoff", lambda _attempt: None)
+    _install_stream(
+        monkeypatch,
+        _FakeStream(
+            [],
+            status_code=400,
+            body=b'{"error": {"message": "unsupported parameter: presence_penalty"}}',
+        ),
+    )
+
+    with pytest.raises(LLMError) as excinfo:
+        list(_client().stream_with_tools([{"role": "user", "content": "x"}], tools=_TOOLS))
+
+    assert excinfo.value.code == "LLM_FAILED"
+
+
+# --------------------------------------------------------------------------- #
+# QA 独立验证：errors.py 的 code= 参数
+# --------------------------------------------------------------------------- #
+
+
+def test_zhiji_error_custom_code_does_not_leak() -> None:
+    """实例级 code 只能影响自己，不能污染类属性（否则后续异常会带错错误码）。"""
+
+    assert LLMError("boom", code="TOOL_UNSUPPORTED").code == "TOOL_UNSUPPORTED"
+    assert LLMError("boom").code == "LLM_FAILED"
+    # 空串视为未指定，保持类默认值
+    assert LLMError("boom", code="").code == "LLM_FAILED"
+
+
+def test_error_response_carries_custom_code() -> None:
+    """API / CLI 统一错误结构必须把细分 code 透出去。"""
+
+    payload = error_response(LLMError("该模型不支持工具调用", hint="换模型", code="TOOL_UNSUPPORTED"))
+
+    assert payload["error"]["code"] == "TOOL_UNSUPPORTED"
+    assert payload["error"]["message"] == "该模型不支持工具调用"
+    assert payload["error"]["hint"] == "换模型"
+
+
+# --------------------------------------------------------------------------- #
+# QA 独立验证：请求体逐字段等价（_payload 抽取的回归护栏）
+# --------------------------------------------------------------------------- #
+
+
+def test_stream_chunks_payload_fields_identical_to_pre_refactor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``stream_chunks`` 的请求体在抽取 _payload 前后逐字段等价（含 response_format）。"""
+
+    seen = _install_stream(monkeypatch, _FakeStream([_text_chunk("hi"), _sse("[DONE]")]))
+
+    assert list(
+        _client().stream_chunks(
+            [{"role": "user", "content": "x"}],
+            temperature=0.7,
+            max_tokens=123,
+            response_format={"type": "json_object"},
+        )
+    ) == ["hi"]
+
+    assert seen["json"] == {
+        "model": "m",
+        "messages": [{"role": "user", "content": "x"}],
+        "temperature": 0.7,
+        "max_tokens": 123,
+        "response_format": {"type": "json_object"},
+        "stream": True,
+    }
+
+
+def test_complete_with_tools_payload_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``complete_with_tools`` 的请求体形状：有 tools 才下发 tools / tool_choice。"""
+
+    seen = _install_post(monkeypatch, httpx.Response(200, json=_completion({"content": "ok"})))
+
+    _client().complete_with_tools(
+        [{"role": "user", "content": "hi"}], tools=_TOOLS, temperature=0.1, max_tokens=64
+    )
+
+    assert seen["json"] == {
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "temperature": 0.1,
+        "max_tokens": 64,
+        "tools": _TOOLS,
+        "tool_choice": "auto",
+    }
