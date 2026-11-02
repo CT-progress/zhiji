@@ -13,6 +13,8 @@ tmp/
 models/
 .backup/
 .pytest-tmp*/
+.qa-tmp*/
+.pytest-tmp-root/
 ms-playwright/
 .pytest_cache/
 .ruff_cache/

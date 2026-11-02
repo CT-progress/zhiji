@@ -28,11 +28,11 @@ from zhiji.storage.note_repository import NoteRepository
 from zhiji.storage.scope import ANY_USER, UserScope
 from zhiji.storage.tables import TaskRow
 from zhiji.tasks import TaskContext, TaskWorker
+from zhiji.web.sse import QUEUE_EMPTY, _queue_get, _sse
 
 DocAction = Literal["summarize", "ask", "continue", "polish"]
 DocFormat = Literal["markdown", "text", "html"]
 SourceType = Literal["blank", "note", "knowledge"]
-_QUEUE_EMPTY = object()
 
 
 class DocCreate(BaseModel):
@@ -65,17 +65,6 @@ class DocBatchRequest(BaseModel):
     doc_ids: list[str] = Field(default_factory=list)
     action: Literal["convert"] = "convert"
     target_format: Literal["html", "text"] = "html"
-
-
-def _sse(payload: dict) -> str:
-    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-
-
-def _queue_get(target: queue.Queue, timeout: float):
-    try:
-        return target.get(timeout=timeout)
-    except queue.Empty:
-        return _QUEUE_EMPTY
 
 
 def _clean_title(value: str) -> str:
@@ -322,7 +311,7 @@ def create_docs_router(
                         cancelled.set()
                         break
                     item = await loop.run_in_executor(None, _queue_get, events, 0.5)
-                    if item is _QUEUE_EMPTY:
+                    if item is QUEUE_EMPTY:
                         continue
                     if item is None:
                         break

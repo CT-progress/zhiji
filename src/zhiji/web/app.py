@@ -63,6 +63,7 @@ from zhiji.storage import TaskRepository
 from zhiji.storage.scope import ANY_USER, UserScope
 from zhiji.storage.tables import TaskRow, UserRow
 from zhiji.tasks import TaskContext, TaskWorker, get_worker
+from zhiji.web.agent_api import create_agent_router
 from zhiji.web.docs_api import create_docs_router
 from zhiji.web.knowledge_api import create_knowledge_router
 from zhiji.web.media_api import create_media_router
@@ -1264,6 +1265,16 @@ def create_app(
             _scope_user,
             storage=media_storage,
             resolve_worker=_resolve_worker,
+        )
+    )
+    # ---- Agent 面板 API（阶段 E · 工作区④ 的 chips 与 diff 确认）---------
+    # 与 /api/docs/* 无前缀冲突；注册在 docs 之后，便于对照阅读改造清单。
+    app.include_router(
+        create_agent_router(
+            auth_database,
+            _scope_user,
+            config=config,
+            resolve_model=_resolve_model,
         )
     )
     return app

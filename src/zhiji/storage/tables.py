@@ -490,3 +490,109 @@ class KnowledgeChunkRow(Base):
 
     def __repr__(self) -> str:
         return f"<KnowledgeChunkRow id={self.id!r} document_id={self.document_id!r}>"
+
+
+class AgentRunRow(Base):
+    """一次 agent 运行。M2 全局入口复用同一张表，只多一个 source 字段区分入口。
+
+    字段定义见 ``docs/DESIGN_DOCS_AGENT.md`` §4。三条设计要点：
+
+    - ``state_json`` 存整个 ``AgentState.model_dump(mode="json")``，是「挂起-确认-
+      续跑」的唯一依据；必须包含完整 ``messages``（含 assistant ``tool_calls``），
+      否则续跑时模型看不到自己上一步要调什么工具；
+    - ``source`` 区分入口（``docs`` / ``global``），M2 全局入口复用本表的关键；
+    - ``doc_id`` 可空，M2 全局入口没有绑定文档。
+    """
+
+    __tablename__ = "agent_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True, default=None
+    )
+    #: 会话 id：M1 由前端生成一个 panel 级 uuid，M2 复用全局会话 id
+    conversation_id: Mapped[str | None] = mapped_column(String(36), index=True, default=None)
+    #: 入口来源：docs（M1）/ global（M2）。M2 全局入口复用本表的关键
+    source: Mapped[str] = mapped_column(String(24), default="docs", index=True)
+    #: running / waiting_approval / succeeded / failed / cancelled / interrupted
+    status: Mapped[str] = mapped_column(String(20), index=True, default="running")
+    #: 用户原始输入
+    goal: Mapped[str] = mapped_column(Text, default="")
+    #: 绑定文档上下文（M2 全局入口为 None）
+    doc_id: Mapped[str | None] = mapped_column(String(36), index=True, default=None)
+    doc_title: Mapped[str] = mapped_column(String(240), default="")
+    draft_version: Mapped[int] = mapped_column(Integer, default=0)
+    model: Mapped[str | None] = mapped_column(String(80), default=None)
+    allow_write: Mapped[bool] = mapped_column(Boolean, default=True)
+    #: AgentState 全量 JSON。「挂起-确认-续跑」与 M2 断点恢复的唯一依据
+    state_json: Mapped[str] = mapped_column(Text, default="{}")
+    final_text: Mapped[str | None] = mapped_column(Text, default=None)
+    step_count: Mapped[int] = mapped_column(Integer, default=0)
+    tool_call_count: Mapped[int] = mapped_column(Integer, default=0)
+    tokens_used: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str | None] = mapped_column(Text, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+
+    __table_args__ = (Index("ix_agent_runs_user_created", "user_id", "created_at"),)
+
+    def __repr__(self) -> str:
+        return f"<AgentRunRow id={self.id!r} status={self.status!r} source={self.source!r}>"
+
+
+class AgentStepRow(Base):
+    """决策环的一步：一次 LLM 调用 / 一次工具调用 / 一次审批。构成可回放时间轴。"""
+
+    __tablename__ = "agent_steps"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True
+    )
+    step_no: Mapped[int] = mapped_column(Integer, default=0)
+    #: llm / tool / approval
+    kind: Mapped[str] = mapped_column(String(16), default="llm")
+    #: 摘要，不是全文
+    summary: Mapped[str] = mapped_column(Text, default="")
+    #: LLM 文本输出
+    content: Mapped[str | None] = mapped_column(Text, default=None)
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    tokens: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str | None] = mapped_column(Text, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+    __table_args__ = (Index("ix_agent_steps_run_step", "run_id", "step_no"),)
+
+    def __repr__(self) -> str:
+        return f"<AgentStepRow run={self.run_id!r} no={self.step_no!r} kind={self.kind!r}>"
+
+
+class ToolInvocationRow(Base):
+    """一次工具调用明细：参数、结果摘要、审批结果、幂等键。用于成本核算与复现。"""
+
+    __tablename__ = "tool_invocations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True
+    )
+    step_id: Mapped[str | None] = mapped_column(String(36), index=True, default=None)
+    tool_call_id: Mapped[str] = mapped_column(String(64), default="")
+    tool_name: Mapped[str] = mapped_column(String(64), index=True)
+    args_json: Mapped[str] = mapped_column(Text, default="{}")
+    result_summary: Mapped[str] = mapped_column(Text, default="")
+    ok: Mapped[bool] = mapped_column(Boolean, default=True)
+    error: Mapped[str | None] = mapped_column(Text, default=None)
+    #: none / approved / rejected / auto（同 run 内同参数第二次起自动放行）
+    approval: Mapped[str] = mapped_column(String(16), default="none")
+    dedupe_key: Mapped[str | None] = mapped_column(String(120), default=None)
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+    __table_args__ = (Index("ix_tool_invocations_run_tool", "run_id", "tool_name"),)
+
+    def __repr__(self) -> str:
+        return f"<ToolInvocationRow run={self.run_id!r} tool={self.tool_name!r}>"
