@@ -56,6 +56,21 @@ EXPECTED_TOOL_METADATA: list[tuple[str, str, bool]] = [
 # ---- Fake LLM ----------------------------------------------------------
 
 
+def _fake_stream(reply: LLMReply, chunks: int = 3) -> Iterator[dict[str, Any]]:
+    """把一条完整回复切成若干片，模拟 ``stream_with_tools`` 的帧序列。
+
+    刻意切成多片而不是一次吐完：如果 Runtime 忘了把增量转成 ``delta`` 事件，
+    一次性吐完的假实现照样能让断言通过，测不出问题。
+    """
+
+    text = reply.content or ""
+    if text:
+        size = max(1, len(text) // chunks)
+        for index in range(0, len(text), size):
+            yield {"type": "delta", "content": text[index : index + size]}
+    yield {"type": "done", "reply": reply}
+
+
 class FakeLLM:
     """脚本化的 LLM：按预设序列吐 :class:`LLMReply`，并记录收到的 messages/tools。
 
@@ -108,6 +123,26 @@ class FakeLLM:
         if self._loop and self._last is not None:
             return self._last
         return LLMReply(content=self.final_text)
+
+    def stream_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = "auto",
+        temperature: float = 0.3,
+        max_tokens: int = 8000,
+    ) -> Iterator[dict[str, Any]]:
+        """流式版本：复用 ``complete_with_tools`` 的脚本与记录，再切成增量帧。"""
+
+        reply = self.complete_with_tools(
+            messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        yield from _fake_stream(reply)
 
     def complete(
         self,
@@ -217,6 +252,23 @@ def _types(events: list[dict[str, Any]]) -> list[str]:
     return [str(event["type"]) for event in events]
 
 
+def _seq(events: list[dict[str, Any]]) -> list[str]:
+    """事件类型序列，**剔除流式的 ``delta``**。
+
+    真流式上线后，每轮思考在 ``step`` 之前都会先吐一串 ``delta`` 增量帧，
+    帧数随模型分片变化（与文本长度相关），不适合写进「精确序列」断言。
+    这里只保留有语义的事件，用于和设计 §6 的链路对照。
+    """
+
+    return [str(event["type"]) for event in events if event["type"] != EventType.DELTA.value]
+
+
+def _first(events: list[dict[str, Any]], type_name: str) -> dict[str, Any] | None:
+    """按事件类型取第一条，避免被前置的 ``delta`` 帧打乱下标。"""
+
+    return next((event for event in events if event["type"] == type_name), None)
+
+
 def _doc_content(database: Database, doc: str) -> str:
     with database.session_scope() as session:
         row = DocRepository(session).get(doc)
@@ -253,7 +305,8 @@ def test_readonly_chain_event_sequence(
     state = _state(doc_id)
     events = list(_runtime(llm, registry).run(state))
 
-    assert _types(events) == [
+    # 语义事件序列（不含流式 delta）。与设计 §6 的 ``[read_document] → 纯文本`` 两步收尾一致。
+    assert _seq(events) == [
         EventType.STEP.value,
         EventType.TOOL_CALL.value,
         EventType.TOOL_RESULT.value,
@@ -261,15 +314,54 @@ def test_readonly_chain_event_sequence(
         EventType.FINAL.value,
     ]
     assert state.step_no == 2
-    assert events[2]["ok"] is True
-    assert events[2]["name"] == "read_document"
-    assert events[-1]["status"] == "succeeded"
-    assert "周会" in events[-1]["text"]
+    tool_result = _first(events, EventType.TOOL_RESULT.value)
+    assert tool_result is not None
+    assert tool_result["ok"] is True
+    assert tool_result["name"] == "read_document"
+    final = _first(events, EventType.FINAL.value)
+    assert final is not None
+    assert final["status"] == "succeeded"
+    assert "周会" in final["text"]
     # 工具结果已回灌进 messages，模型下一轮能看到
     assert any(message["role"] == "tool" for message in state.messages)
     # 只有一次工具调用，且没有挂起
     assert state.tool_calls_total == 1
     assert state.pending is None
+
+
+def test_readonly_chain_streams_deltas_before_step(
+    registry: ToolRegistry, doc_id: str
+) -> None:
+    """真流式：每轮 ``step`` 之前必须先有一串 ``delta``，且拼接结果等于该轮文本。
+
+    这是 P0 缺口 1 的核心验收——后端边收边推，前端才能做真正的打字机，
+    而不是等收到完整 ``step`` 再客户端逐字揭示。
+    """
+
+    llm = FakeLLM(
+        [
+            LLMReply(
+                content="我先读一下段落索引。",
+                tool_calls=[ToolCall(id="c1", name="read_document", arguments={"mode": "outline"})],
+            ),
+            LLMReply(content="文档共 4 段，讲的是周会安排与下周计划。"),
+        ]
+    )
+    state = _state(doc_id)
+    events = list(_runtime(llm, registry).run(state))
+
+    # 至少有两轮思考，每轮一发 delta
+    assert any(event["type"] == EventType.DELTA.value for event in events)
+
+    # 把每个 step 之前的 delta 拼起来，必须等于该 step 的文本
+    buffer = ""
+    for event in events:
+        if event["type"] == EventType.DELTA.value:
+            buffer += event["text"]
+        elif event["type"] == EventType.STEP.value:
+            assert buffer == event["content"], "delta 拼接必须等于 step 文本"
+            buffer = ""
+    assert buffer == "", "最后一个 step 之后的 delta 必须有对应 step 收口"
 
 
 def test_read_document_outline_reports_blocks(registry: ToolRegistry, doc_id: str) -> None:

@@ -180,6 +180,31 @@ class ScriptedLLM:
             return self._replies.pop(0)
         return LLMReply(content=self.final_text)
 
+    def stream_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = "auto",
+        temperature: float = 0.3,
+        max_tokens: int = 8000,
+    ) -> Iterator[dict[str, Any]]:
+        """流式版本：复用脚本与协议校验，再切成增量帧。"""
+
+        reply = self.complete_with_tools(
+            messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        text = reply.content or ""
+        if text:
+            size = max(1, len(text) // 3)
+            for index in range(0, len(text), size):
+                yield {"type": "delta", "content": text[index : index + size]}
+        yield {"type": "done", "reply": reply}
+
     def complete(
         self,
         messages: list[dict[str, Any]],

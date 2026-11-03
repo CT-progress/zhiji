@@ -723,11 +723,17 @@ sequenceDiagram
 | `error` | `code`, `message`, `retryable` | 轨迹条标红 + 一句话说明 + `重试` 按钮 |
 | `done` | `run_id` | 兜底收流（等价于 `[DONE]`） |
 
-> ⚠️ **实现状态（T14 施工时发现）**：`delta` 事件**后端目前不发**。`runtime.py` 走的是非流式
-> `complete_with_tools()`，只在第 275 行 yield 一次 `step_event`（带完整 `reply.content`）。
-> 前端 `useAgentRun` 因此做了**客户端逐字揭示**（typewriter）来保证打字机观感，收到
-> `final` / `done` / 停止时立即冲刷。`delta` 分支已实现，后端将来把 `_think()` 换成
-> `stream_with_tools()` 后自动生效，前端无需改动。
+> ✅ **实现状态**：`delta` 事件**已由后端真流式发出**。`runtime.py` 的 `_think()` 改为
+> 走 `LLMProvider.stream_with_tools()`：每收到一个文本增量分片就 `yield delta_event(text)`，
+> 主循环再补一个 `step_event`（带完整 `reply.content`）以满足「拿到完整段落即可做 diff/引用」
+> 的语义。前端 `useAgentRun.onDelta` 直接把 `delta` 追加进气泡并标 `streamed`，`onStep` 在
+> 收到同内容的 `step` 时消费掉 `streamed` 标记、不再重复打字——真正的边收边显，首字延迟降到
+> 首个 chunk 的往返时间，而非整段生成时间。`stream_with_tools` 在 `llm/client.py` 已落地，
+> `tests/test_llm_tools.py` 覆盖分片累加与断流；`tests/test_agent_runtime.py` 的
+> `test_readonly_chain_streams_deltas_before_step` 断言「每轮 step 之前的 delta 拼接 == step 文本」。
+>
+> 降级路径（模型不支持 tools → `LLMError(code="TOOL_UNSUPPORTED"`）仍走非流式 `complete()`，
+> 该分支本就只有一段纯文本、无工具分片，不套流式无收益。
 
 `blocks[]` 元素结构（`DiffBlock.model_dump()`）：
 

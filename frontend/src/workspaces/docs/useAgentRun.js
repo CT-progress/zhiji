@@ -180,7 +180,15 @@ export function useAgentRun(options = {}) {
    * @returns {object} 消息代理
    */
   function pushMessage(role, text = '') {
-    messages.value.push({ id: createId(role), role, text, cards: [], expanded: false })
+    messages.value.push({
+      id: createId(role),
+      role,
+      text,
+      cards: [],
+      expanded: false,
+      //: 本条气泡的文字是否来自 delta 流式增量（用于和随后的 step 去重）
+      streamed: false,
+    })
     return messages.value[messages.value.length - 1]
   }
 
@@ -291,13 +299,23 @@ export function useAgentRun(options = {}) {
     const content = typeof event.content === 'string' ? event.content : ''
     if (!content) return
     const last = lastMessage()
+    // 流式模式下后端先推 delta 再推同内容的 step。delta 已经把这段文字显示出来了，
+    // 这里再打一遍就是重复；消费掉标记后直接返回。
+    if (last && last.role === 'agent' && last.streamed) {
+      last.streamed = false
+      status.value = 'streaming'
+      return
+    }
     const target = last && last.role === 'agent' && !last.text ? last : pushMessage('agent')
     status.value = 'streaming'
     enqueueTypewriter(target, content)
   }
 
   /**
-   * `delta`：追加到当前 agent 气泡（后端若后续支持流式增量，这里天然可用）。
+   * `delta`：文本增量，直接追加（真流式，不再走客户端逐字揭示）。
+   *
+   * 后端走 `stream_with_tools` 时每个 chunk 推一帧，首字延迟从「整段生成时间」
+   * 降到「首个 chunk 往返」。降级模式不发 delta，仍然由 `step` 走打字机。
    *
    * @param {object} event 事件帧
    * @returns {void}
@@ -306,8 +324,12 @@ export function useAgentRun(options = {}) {
     const text = typeof event.text === 'string' ? event.text : ''
     if (!text) return
     flushTypewriterNow()
-    const last = lastMessageOf('agent') || pushMessage('agent')
+    let last = lastMessageOf('agent')
+    // 上一条 agent 气泡已经挂过工具轨迹，说明模型进入了下一轮，另起一条
+    const hasTrace = Boolean(last && last.cards.some((card) => card.type === 'trace'))
+    if (!last || hasTrace) last = pushMessage('agent')
     last.text += text
+    last.streamed = true
     status.value = 'streaming'
   }
 

@@ -42,6 +42,7 @@ from zhiji.agent.events import (
     ErrorCode,
     approval_required_event,
     artifact_event,
+    delta_event,
     diff_proposal_event,
     error_event,
     final_event,
@@ -123,7 +124,25 @@ class LLMProvider(Protocol):
         temperature: float = 0.3,
         max_tokens: int = 8000,
     ) -> LLMReply:
-        """带工具的一次补全。"""
+        """带工具的一次补全（非流式）。"""
+
+        ...
+
+    def stream_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = "auto",
+        temperature: float = 0.3,
+        max_tokens: int = 8000,
+    ) -> Iterator[dict[str, Any]]:
+        """带工具的流式补全。
+
+        产出 ``{"type": "delta", "content": str}`` 增量帧，最后以
+        ``{"type": "done", "reply": LLMReply}`` 收尾。
+        """
+
         ...
 
     def complete(
@@ -264,9 +283,9 @@ class AgentRuntime:
 
             state.step_no += 1
 
-            # ② 思考
+            # ② 思考（流式：deltas 边收边推，返回值是拼装好的完整回复）
             try:
-                reply = self._think(client, state, tools, degraded=degraded)
+                reply = yield from self._think(client, state, tools, degraded=degraded)
             except LLMError as exc:
                 if exc.code == "TOOL_UNSUPPORTED" and not degraded:
                     # 用户会配各种中转模型，这条降级分支必须存在（§3.1）
@@ -421,12 +440,42 @@ class AgentRuntime:
         tools: list[dict[str, Any]],
         *,
         degraded: bool,
-    ) -> LLMReply:
-        """一轮思考。降级模式下走纯文本补全（不带 tools）。"""
+    ) -> Generator[dict[str, Any], None, LLMReply]:
+        """一轮思考，**边收边推** ``delta`` 事件。
+
+        走流式的理由：非流式要等整段生成完才拿到 ``reply.content``，用户看到的
+        「打字机」只能是客户端把整段文本逐字揭示，首字延迟等于整段生成时间。
+        流式之后首字延迟降到首个 chunk 的往返时间。
+
+        降级模式（模型不支持工具调用）仍走 ``complete()``：那条路径本来就只产出
+        一段纯文本，没有工具分片要拼，再套一层流式没有收益。
+
+        Yields:
+            ``delta`` 事件（文本增量）。
+
+        Returns:
+            拼装好的完整回复。若流在没有 ``done`` 的情况下结束（provider 提前断流），
+            用已收到的增量兜底，避免把已经显示给用户的文字丢掉。
+        """
 
         if degraded:
             return LLMReply(content=client.complete(state.messages))
-        return client.complete_with_tools(state.messages, tools=tools or None)
+
+        parts: list[str] = []
+        for item in client.stream_with_tools(state.messages, tools=tools or None):
+            kind = item.get("type")
+            if kind == "delta":
+                text = item.get("content") or ""
+                if text:
+                    parts.append(text)
+                    yield delta_event(text)
+                continue
+            if kind == "done":
+                reply = item.get("reply")
+                if isinstance(reply, LLMReply):
+                    return reply
+        # 没有 done 帧：按已收到的增量收尾，主循环会据此走「最终答复」分支
+        return LLMReply(content="".join(parts))
 
     def _run_tool_calls(
         self,
