@@ -30,12 +30,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from zhiji.agent.events import ErrorCode, EventType
+from zhiji.agent.prompts import LOCAL_TZ, build_agent_system_prompt
 from zhiji.agent.runtime import AgentRuntime
 from zhiji.agent.state import MAX_STEPS, AgentState
 from zhiji.agent.tools import build_default_registry
@@ -945,3 +947,48 @@ def test_cancel_between_tool_calls_keeps_protocol_valid(
     assert _protocol_gaps(state.messages) == [], (
         "取消直接 return，c2/c3 没有 role=tool 回复：state_json 里的 messages 已违反协议"
     )
+
+
+# ---- 攻击 15：system prompt 里必须带「当前时间」 -----------------------
+#
+# 失败现象（QA 真机，PRD 故事 6）：模型正确抽出三条结论，然后停在
+# 「今天是几号？我这边拿不到当前日期」，主动放弃建待办。能力不缺，缺一个事实。
+
+
+def test_system_prompt_carries_current_time_and_relative_time_rule() -> None:
+    """prompt 必须给出当前时间（带时区）、星期几，以及相对时间的换算规则。
+
+    传入的是 UTC 时间，断言的是东八区结果——容器里通常是 UTC，直接渲染 UTC
+    会让「明天下班前」整体偏 8 小时。
+    """
+
+    now = datetime(2025, 1, 30, 2, 15, tzinfo=UTC)  # == 北京时间 10:15
+    prompt = build_agent_system_prompt(AgentState(run_id="r1"), now=now)
+
+    assert "2025-01-30T10:15:00+08:00" in prompt
+    assert "星期四" in prompt, "模型算「下周一」需要星期几"
+    assert "due_date" in prompt
+    assert "ISO 8601" in prompt
+    assert "今天是几号" in prompt, "要明确禁止反问用户今天是几号"
+    assert "明天" in prompt and "下周一" in prompt
+
+
+def test_system_prompt_time_follows_injected_now() -> None:
+    """时间必须是每次调用现算的，不能是模块导入时算一次（进程常驻会过期）。"""
+
+    state = AgentState(run_id="r1")
+    day_one = build_agent_system_prompt(state, now=datetime(2025, 1, 30, 9, 0, tzinfo=LOCAL_TZ))
+    day_two = build_agent_system_prompt(state, now=datetime(2025, 2, 3, 9, 0, tzinfo=LOCAL_TZ))
+
+    assert "2025-01-30" in day_one and "星期四" in day_one
+    assert "2025-01-30" not in day_two
+    assert "2025-02-03" in day_two and "星期一" in day_two
+
+
+def test_system_prompt_default_now_is_today() -> None:
+    """不传 ``now`` 时用当前时刻（老调用方签名不变）。"""
+
+    today = datetime.now(LOCAL_TZ).date().isoformat()
+    prompt = build_agent_system_prompt(AgentState(run_id="r1"))
+
+    assert today in prompt

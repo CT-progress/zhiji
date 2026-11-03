@@ -51,6 +51,30 @@ class RangeError(ValueError):
 #: 错的位置改写」，所以这种情况必须报错，而不是猜。
 _RANGE_KEYS = ("start", "end", "block_start", "block_end", "block_index")
 
+#: ``arg_bool`` 认作真的字符串（模型偶尔把布尔写成字符串）
+_TRUE_WORDS = frozenset({"true", "1", "yes", "y", "on"})
+
+
+def arg_bool(args: dict[str, Any], key: str) -> bool:
+    """取布尔参数；容忍模型把 ``true`` 写成字符串 ``"true"`` / ``"1"``。
+
+    Args:
+        args: 工具参数。
+        key: 参数名。
+
+    Returns:
+        只有明确的真值才返回 ``True``；缺省、``None``、无法解析一律 ``False``。
+    """
+
+    value = args.get(key)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().casefold() in _TRUE_WORDS
+    if isinstance(value, int):
+        return value != 0
+    return False
+
 
 def _reject_non_integer_range_args(args: dict[str, Any]) -> None:
     """range 参数出现了却不是整数 → 直接报错（不允许静默回退到选区）。
@@ -310,6 +334,8 @@ class UpdateDocumentTool:
             "`append` 在文末追加；"
             "`whole` 整篇替换（仅当用户明确说「重写全文」时才用）。"
             "new_text 必须是你写好的**完整最终文本**，不要写占位符。\n"
+            "用户说「按大纲重写一版」「整篇重写」「全部重写」这类整篇重写时，"
+            "把 whole 置 true，diff 才会走全文视图；段落级修改不要置。\n"
             "何时用：用户要求改写、压缩、扩写、润色、插入或删除正文内容时。\n"
             "何时不用：不要用它改标题（M1 不支持）；不要把内容存成笔记（用 "
             "create_note）；不要在没读过正文、没确认段落下标的情况下凭猜测定 range。"
@@ -322,7 +348,10 @@ class UpdateDocumentTool:
                 "mode": {
                     "type": "string",
                     "enum": ["range", "append", "whole"],
-                    "description": "range=替换区间，append=文末追加，whole=整篇替换",
+                    "description": (
+                        "range=替换区间，append=文末追加，"
+                        "whole=整篇替换（用户明确说重写全文时用，同时把 whole 置 true）"
+                    ),
                 },
                 "new_text": {
                     "type": "string",
@@ -343,6 +372,13 @@ class UpdateDocumentTool:
                 "end": {
                     "type": "integer",
                     "description": "range 模式的结束字符偏移（右开），通常来自选区",
+                },
+                "whole": {
+                    "type": "boolean",
+                    "description": (
+                        "整篇重写时置 true（PRD §4.3：用户明确说「重写全文」→ 全文 diff 视图）。"
+                        "段落级修改、局部润色、追加都不要置，保持段落级 diff"
+                    ),
                 },
             },
             "required": ["mode", "new_text"],
@@ -408,7 +444,11 @@ class UpdateDocumentTool:
                     "提案与原文完全一致，没有产生任何修改。请调整改写内容，或直接回答用户。"
                 )
 
-            diff = build_diff(old_text, updated)
+            # PRD §4.3：全文 diff 只有两个入口——用户明确说「重写全文」（模型置
+            # ``whole``，或直接走 ``mode="whole"`` 整篇替换），或变更块数 > 8
+            # （``build_diff`` 自己判）。段落级修改一律留在段落视图。
+            whole_view = arg_bool(args, "whole") or mode == "whole"
+            diff = build_diff(old_text, updated, mode="whole" if whole_view else "auto")
             summary = proposal_summary(diff)
             dedupe_key = f"update_document:{doc_id}"
 
@@ -420,6 +460,7 @@ class UpdateDocumentTool:
                         "doc_id": doc_id,
                         "base_draft_version": ctx.draft_version,
                         "mode": mode,
+                        "diff_mode": diff.get("mode"),
                         "characters": len(updated),
                         "stats": dict(diff.get("stats") or {}),
                     },
@@ -435,6 +476,7 @@ class UpdateDocumentTool:
                     "doc_id": doc_id,
                     "base_draft_version": ctx.draft_version,
                     "mode": mode,
+                    "diff_mode": diff.get("mode"),
                     "applied": True,
                     "characters": len(updated),
                     "sha": digest,

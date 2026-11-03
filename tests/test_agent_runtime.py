@@ -382,6 +382,35 @@ def test_resume_rejected_keeps_document(
     assert any("不要自动重试" in text for text in tool_messages)
 
 
+def test_resume_rejected_tool_result_has_readable_reason(
+    registry: ToolRegistry, doc_id: str, database: Database
+) -> None:
+    """拒绝后 ``tool_result`` 必须带可读说明（QA 真机：``ok=False`` + ``error=None``）。
+
+    前端 ``ToolTrace`` 会把 ``ok=False`` 的行整行标红并展示 ``error``；留空就是
+    一条「没有理由的红行」。用户主动拒绝本来不是故障，所以要给一句人话，并用
+    ``data.rejected`` 把「拒绝」和「工具失败」区分开（事件结构不变）。
+    """
+
+    llm = FakeLLM([_update_reply()])
+    runtime = _runtime(llm, registry)
+    state = _state(doc_id)
+    list(runtime.run(state))
+
+    events = list(runtime.resume(state, approved=False))
+    results = [event for event in events if event["type"] == EventType.TOOL_RESULT.value]
+
+    assert len(results) == 1, "拒绝只应产出一条 tool_result"
+    result = results[0]
+    assert result["ok"] is False
+    assert result["error"], "error 不能为空，否则前端红行没有理由可显示"
+    assert "拒绝" in result["error"]
+    assert result["summary"] and "拒绝" in result["summary"]
+    assert result["data"].get("rejected") is True
+    # 拒绝仍然不许落库
+    assert _doc_content(database, doc_id) == SAMPLE_DOC
+
+
 def test_resume_without_pending_reports_conflict(
     registry: ToolRegistry, doc_id: str
 ) -> None:
@@ -750,8 +779,66 @@ def test_update_document_falls_back_to_selection(
     assert blocks[0]["old_text"] == "## 周会纪要"
 
 
-# ---- 知识库工具：检索与幂等导入 ----------------------------------------
+def test_update_document_whole_flag_forces_full_diff_view(
+    registry: ToolRegistry, doc_id: str
+) -> None:
+    """``whole=true`` → 全文 diff 视图（PRD §4.3 的第一个入口：用户说「重写全文」）。
 
+    段落级替换默认走段落视图；只有显式置 ``whole``（或直接 ``mode="whole"``）才切
+    全文，否则「按大纲重写一版更短的」会被渲染成一堆零散段落块。
+    """
+
+    tool = registry.get("update_document")
+    assert tool is not None
+
+    by_range = tool.invoke(
+        {"mode": "range", "block_start": 0, "block_end": 0, "new_text": "## 周会纪要（改写）"},
+        _ctx(doc_id),
+    )
+    assert by_range.ok is True and by_range.proposal is not None
+    assert by_range.proposal["mode"] == "blocks", "段落级修改不该切全文视图"
+    assert by_range.data["diff_mode"] == "blocks"
+
+    whole = tool.invoke(
+        {
+            "mode": "range",
+            "block_start": 0,
+            "block_end": 0,
+            "new_text": "## 周会纪要（改写）",
+            "whole": True,
+        },
+        _ctx(doc_id),
+    )
+    assert whole.ok is True and whole.proposal is not None
+    assert whole.proposal["mode"] == "full"
+    assert whole.data["diff_mode"] == "full"
+
+    as_string = tool.invoke(
+        {
+            "mode": "range",
+            "block_start": 0,
+            "block_end": 0,
+            "new_text": "## 周会纪要（改写）",
+            "whole": "true",
+        },
+        _ctx(doc_id),
+    )
+    assert as_string.ok is True and as_string.proposal is not None
+    assert as_string.proposal["mode"] == "full", "模型把布尔写成字符串时也要认"
+
+    by_mode = tool.invoke(
+        {"mode": "whole", "new_text": "# 重写后的全文\n\n只剩一段。"}, _ctx(doc_id)
+    )
+    assert by_mode.ok is True and by_mode.proposal is not None
+    assert by_mode.proposal["mode"] == "full", "整篇替换本身就是「重写全文」"
+
+    # 追加是段落级新增，不能因为「文字多」被误判成全文重写
+    appended = tool.invoke({"mode": "append", "new_text": "补充一句。"}, _ctx(doc_id))
+    assert appended.ok is True and appended.proposal is not None
+    assert appended.proposal["mode"] == "blocks"
+
+
+# ---- 知识库工具：检索与幂等导入 ----------------------------------------
 
 def _seed_knowledge(database: Database, *, name: str = "技术资料") -> tuple[str, str]:
     """建一个资料库 + 一份带切片的资料，返回 ``(library_id, document_id)``。"""
@@ -858,3 +945,126 @@ def test_import_note_to_knowledge_requires_library(
 
     assert result.ok is False
     assert "library_id" in (result.error or "")
+
+
+def test_import_note_to_knowledge_accepts_library_name(
+    registry: ToolRegistry, doc_id: str, database: Database
+) -> None:
+    """``library_id`` 传库名也能导入（PRD 故事 2：「挂到技术分类下」）。
+
+    工具数锁定 8 个，没有「查资料库」这一个，所以名称解析必须由这个参数自己完成；
+    否则模型只能停下来问用户要 id，故事 2 直接不可达。
+
+    同时守住幂等键口径：**用库名和用 id 必须是同一个 dedupe_key**，否则同一操作
+    会被当成两次，重复预览 / 重复确认。
+    """
+
+    with database.session_scope() as session:
+        library = KnowledgeRepository(session).create_library(name="技术分类")
+        note = NoteRepository(session).create(
+            title="向量检索入门", content="向量检索用近似最近邻找相似片段。"
+        )
+        library_id, note_id = library.id, note.id
+
+    tool = registry.get("import_note_to_knowledge")
+    assert tool is not None
+
+    preview = tool.invoke({"note_id": note_id, "library_id": "技术分类"}, _ctx(doc_id))
+    assert preview.ok is True, preview.error
+    assert preview.data["preview"]["library_id"] == library_id
+    assert preview.dedupe_key == f"import_note_to_knowledge:{note_id}:{library_id}"
+
+    applied = tool.invoke(
+        {"note_id": note_id, "library_id": "技术分类"},
+        _ctx(doc_id, scratchpad={"approved": True}),
+    )
+    assert applied.ok is True, applied.error
+    assert applied.data["created"] is True
+
+    # 换成 id 再导一次：同一个库 → 只更新，不新增
+    again = tool.invoke(
+        {"note_id": note_id, "library_id": library_id},
+        _ctx(doc_id, scratchpad={"approved": True}),
+    )
+    assert again.ok is True
+    assert again.dedupe_key == preview.dedupe_key
+    assert again.data["created"] is False
+    assert again.data["document_id"] == applied.data["document_id"]
+    with database.session_scope() as session:
+        assert len(KnowledgeRepository(session).list_documents()) == 1
+
+
+def test_import_note_to_knowledge_matches_library_name_loosely(
+    registry: ToolRegistry, doc_id: str, database: Database
+) -> None:
+    """名称匹配大小写不敏感、忽略空格，并支持包含关系。"""
+
+    with database.session_scope() as session:
+        library = KnowledgeRepository(session).create_library(name="Tech Notes")
+        note = NoteRepository(session).create(title="向量检索入门", content="向量检索。")
+        library_id, note_id = library.id, note.id
+
+    tool = registry.get("import_note_to_knowledge")
+    assert tool is not None
+
+    for raw in ("technotes", "Tech  Notes", "tech"):
+        result = tool.invoke(
+            {"note_id": note_id, "library_id": raw},
+            _ctx(doc_id, scratchpad={"approved": True}),
+        )
+        assert result.ok is True, f"{raw!r} 未命中：{result.error}"
+        assert result.data["library_id"] == library_id
+
+
+def test_import_note_to_knowledge_reports_ambiguous_library_name(
+    registry: ToolRegistry, doc_id: str, database: Database
+) -> None:
+    """多个库都匹配时不许自己挑一个：列出「名称 + id」让模型去问用户。"""
+
+    with database.session_scope() as session:
+        repo = KnowledgeRepository(session)
+        first = repo.create_library(name="技术分类A")
+        second = repo.create_library(name="技术分类B")
+        note = NoteRepository(session).create(title="向量检索入门", content="向量检索。")
+        note_id = note.id
+        ids = (first.id, second.id)
+
+    tool = registry.get("import_note_to_knowledge")
+    assert tool is not None
+    result = tool.invoke(
+        {"note_id": note_id, "library_id": "技术分类"},
+        _ctx(doc_id, scratchpad={"approved": True}),
+    )
+
+    assert result.ok is False
+    assert "技术分类A" in (result.error or "") and "技术分类B" in (result.error or "")
+    for library_id in ids:
+        assert library_id in (result.error or ""), "候选必须带 id，模型才能让用户选"
+    with database.session_scope() as session:
+        assert KnowledgeRepository(session).list_documents() == [], "歧义时绝不能落库"
+
+
+def test_import_note_to_knowledge_reports_unknown_library_name(
+    registry: ToolRegistry, doc_id: str, database: Database
+) -> None:
+    """零命中时报「没有找到 X 对应的资料库」，并给出可用库名。"""
+
+    _seed_knowledge(database)
+    with database.session_scope() as session:
+        note = NoteRepository(session).create(title="向量检索入门", content="向量检索。")
+        note_id = note.id
+
+    tool = registry.get("import_note_to_knowledge")
+    assert tool is not None
+    result = tool.invoke(
+        {"note_id": note_id, "library_id": "运营库"},
+        _ctx(doc_id, scratchpad={"approved": True}),
+    )
+
+    assert result.ok is False
+    error = result.error or ""
+    assert "没有找到「运营库」对应的资料库" in error
+    assert "技术资料" in error, "要提示可用库名，模型才能问用户"
+    with database.session_scope() as session:
+        # 只有 _seed_knowledge 建的那一份，没有因为「库名对不上」而落库
+        assert len(KnowledgeRepository(session).list_documents()) == 1

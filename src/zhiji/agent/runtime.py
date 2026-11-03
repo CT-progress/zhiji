@@ -77,6 +77,13 @@ _REJECTED_HINT = (
     "用户拒绝了这个操作，没有写入任何内容。请询问用户想换什么方向，"
     "或只给建议不动正文，不要自动重试同一个改法。"
 )
+#: 拒绝分支 ``tool_result`` 的可读说明。
+#:
+#: ``ok=False`` 的行前端会整行标红并展示 ``error``；这里留空会让用户看到一条
+#: 「没有理由的红行」，而「用户自己拒绝」本来不是故障。事件结构不变（仍是
+#: ``tool_result``），只是把 ``error`` 填成人话，并在 ``data.rejected`` 里留一个
+#: 机器可判的标志，供前端/回放区分「拒绝」与「工具失败」。
+_REJECTED_NOTICE = "用户拒绝了该操作，没有写入任何内容。"
 #: 挂起时同轮后续调用未执行 → 补的 tool 回复（每个 id 都必须有回复，§5.2）
 _SUSPENDED_HINT = "本次运行已挂起等待用户确认，该工具未执行；如需继续请重新发起。"
 #: 取消时未执行的调用 → 补的 tool 回复
@@ -398,9 +405,9 @@ class AgentRuntime:
                 pending.tool_call_id,
                 pending.tool_name,
                 False,
-                content="用户已拒绝该操作，未写入任何内容。",
-                data={},
-                error=None,
+                content=_REJECTED_NOTICE,
+                data={"rejected": True},
+                error=_REJECTED_NOTICE,
             )
 
         yield from self.run(state, model_name=model_name, is_cancelled=is_cancelled)
