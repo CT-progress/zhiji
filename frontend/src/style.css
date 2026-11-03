@@ -37,6 +37,9 @@
   --info-soft:    rgba(91,141,239,0.14);
   --danger:       #ef4444;
   --danger-soft:  rgba(239,68,68,0.14);
+  /* ---- 成功/新增：diff「新增」侧专用，与 accent 同属青绿系但更亮更绿，可与删除色成对使用 ---- */
+  --success:      #3fbf87;
+  --success-soft: rgba(63,191,135,0.14);
   --warn:         var(--gold);
   --warn-soft:    var(--gold-soft);
   --fs-2xl: 20px;

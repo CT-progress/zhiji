@@ -1,0 +1,134 @@
+{
+  "mode": "blocks",
+  "blocks": [
+    {
+      "kind": "equal",
+      "old_range": [
+        0,
+        1
+      ],
+      "new_range": [
+        0,
+        1
+      ],
+      "omitted_lines": 1
+    },
+    {
+      "kind": "replace",
+      "old_range": [
+        1,
+        2
+      ],
+      "new_range": [
+        1,
+        2
+      ],
+      "old_start": 1,
+      "new_start": 1,
+      "old_text": "我们预计在第三季度把获客成本压到 40 元以下，主要通过加大内容投放、优化投放结构以及提高自然流量占比三条路径实现。",
+      "new_text": "Q3 目标：获客成本压到 40 元以下，靠内容投放、投放结构优化与自然流量三条路径实现。",
+      "segments": [
+        {
+          "text": "Q3 目标：",
+          "changed": true
+        },
+        {
+          "text": "获客成本压到 40 元以下，",
+          "changed": false
+        },
+        {
+          "text": "靠",
+          "changed": true
+        },
+        {
+          "text": "内容投放、投放结构",
+          "changed": false
+        },
+        {
+          "text": "优化与",
+          "changed": true
+        },
+        {
+          "text": "自然流量三条路径实现。",
+          "changed": false
+        }
+      ]
+    },
+    {
+      "kind": "equal",
+      "old_range": [
+        2,
+        3
+      ],
+      "new_range": [
+        2,
+        3
+      ],
+      "omitted_lines": 1
+    },
+    {
+      "kind": "replace",
+      "old_range": [
+        3,
+        4
+      ],
+      "new_range": [
+        3,
+        4
+      ],
+      "old_start": 3,
+      "new_start": 3,
+      "old_text": "风险在于内容产能。目前每周只能产出 3 篇长文，要支撑 50% 的占比至少需要每周 8 篇。",
+      "new_text": "内容产能是最大风险：现在每周 3 篇长文，撑不起 50% 的占比，至少要每周 8 篇。",
+      "segments": [
+        {
+          "text": "内容产能",
+          "changed": false
+        },
+        {
+          "text": "是最大风险：现在",
+          "changed": true
+        },
+        {
+          "text": "每周 3 篇长文，撑",
+          "changed": false
+        },
+        {
+          "text": "不起",
+          "changed": true
+        },
+        {
+          "text": " 50% 的占比",
+          "changed": false
+        },
+        {
+          "text": "，",
+          "changed": true
+        },
+        {
+          "text": "至少要每周 8 篇。",
+          "changed": false
+        }
+      ]
+    },
+    {
+      "kind": "equal",
+      "old_range": [
+        4,
+        6
+      ],
+      "new_range": [
+        4,
+        6
+      ],
+      "omitted_lines": 2
+    }
+  ],
+  "stats": {
+    "changed_blocks": 2,
+    "added_chars": 87,
+    "removed_chars": 104,
+    "old_lines": 11,
+    "new_lines": 11
+  }
+}

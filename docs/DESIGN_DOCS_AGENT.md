@@ -723,6 +723,12 @@ sequenceDiagram
 | `error` | `code`, `message`, `retryable` | 轨迹条标红 + 一句话说明 + `重试` 按钮 |
 | `done` | `run_id` | 兜底收流（等价于 `[DONE]`） |
 
+> ⚠️ **实现状态（T14 施工时发现）**：`delta` 事件**后端目前不发**。`runtime.py` 走的是非流式
+> `complete_with_tools()`，只在第 275 行 yield 一次 `step_event`（带完整 `reply.content`）。
+> 前端 `useAgentRun` 因此做了**客户端逐字揭示**（typewriter）来保证打字机观感，收到
+> `final` / `done` / 停止时立即冲刷。`delta` 分支已实现，后端将来把 `_think()` 换成
+> `stream_with_tools()` 后自动生效，前端无需改动。
+
 `blocks[]` 元素结构（`DiffBlock.model_dump()`）：
 
 ```json
@@ -854,32 +860,71 @@ function current(content) { ... }
 - `captureSelection()` 保留现有实现，但**发送路径改为读 `pinned`**。瞬时选区只用于「选完立刻发」的兜底。
 - 清除触发：点 ×、重新选择、`watch(docId)`、重映射返回 null。
 
-**重映射 `remapSelection(pinned, blocks, newContent, mode)`**
+**重映射 `remapSelection(pinned, blocks, oldContent, newContent, mode)`**
+
+> ⚠️ **本节初版（T15 施工前）的伪代码是错的，已按实现修正。** 初版把 `blocks[].old_range` /
+> `new_range` 当成**字符偏移**直接做 `start += delta`。但 `diff.py` 第 148-168 行的
+> `i1/i2/j1/j2` 来自 `SequenceMatcher(None, old_blocks, new_blocks)`，是**段落下标**。
+> 照初版实现会把选区钉到完全不相干的文字上。**不要改回去。**
+
+必须先把段落下标换成字符偏移，再按字符区间平移：
 
 ```js
-function remapSelection(pinned, blocks, newContent, mode) {
-  if (!pinned) return null
-  if (mode === 'full' || !isReliable(blocks, pinned)) return null   // 触发清除
-  let { start, end } = pinned
-  let overlap = false
-  for (const b of blocks) {
-    const delta = (b.new_range[1] - b.new_range[0]) - (b.old_range[1] - b.old_range[0])
-    if (b.old_range[1] <= start) { start += delta; end += delta }   // 变更在选区之前 → 平移
-    else if (b.old_range[0] >= end) continue                        // 变更在选区之后 → 不动
-    else { overlap = true; end += delta }                            // 与选区重叠 → 只调尾
-  }
-  return { ...pinned, start, end, text: newContent.slice(start, end), updated: overlap }
-}
+// 与后端 split_blocks（diff.py:51-63）语义严格一致，额外记录每段的 [start, end)
+//   text.replace(/\r\n/g,'\n').replace(/\r/g,'\n').replace(/^\n+/,'').replace(/\n+$/,'')
+//       .split('\n\n').filter(b => b.trim())
+function splitBlocksWithSpans(text) { /* → [{start, end, text}] */ }
 
-/** 变更块 > 8，或存在跨选区边界的 delete 块时不可靠 */
-function isReliable(blocks, pinned) {
-  if (blocks.length > DIFF_FULL_MODE_THRESHOLD) return false
-  return !blocks.some(b => b.kind === 'delete' && b.old_range[0] < pinned.start && b.old_range[1] > pinned.end)
+function remapSelection(pinned, blocks, oldContent, newContent, mode = 'blocks') {
+  if (!pinned) return null
+  if (mode === 'full') return null                                  // 全文重写 → 不可靠
+  const spans = splitBlocksWithSpans(oldContent)
+  if (!spans.length) return null
+
+  // 段落下标 → 字符区间 + 长度差
+  const changed = blocks
+    .filter(b => b.kind !== 'equal')
+    .map(b => toCharChange(b, spans, oldContent.length))
+    .filter(Boolean)
+    .sort((a, b) => a.oldCharStart - b.oldCharStart)
+
+  // 门槛按【变更块数】判，不能按 blocks 总数——equal 块不影响可映射性。
+  // 12 段里改 6 处时 blocks 总数可能已达 12，但后端 mode 仍是 blocks，完全可映射。
+  if (!changed.length || changed.length > DIFF_FULL_MODE_THRESHOLD) return null
+  if (changed.some(c => c.kind === 'delete' &&
+      c.oldCharStart < pinned.start && c.oldCharEnd > pinned.end)) return null
+
+  // 累计位移，不要边算边改 start/end：两个变更块都在选区之前且 delta 为负时，
+  // 用「已平移过的 start」去比「未平移的 oldCharEnd」会误判成重叠。
+  let before = 0, inside = 0, overlap = false
+  for (const c of changed) {
+    if (c.oldCharEnd <= pinned.start) { before += c.delta; continue }
+    if (c.oldCharStart >= pinned.end) continue
+    inside += c.delta
+    overlap = true
+  }
+  const start = clamp(pinned.start + before, 0, newContent.length)
+  const end = clamp(pinned.end + before + inside, start, newContent.length)
+  // 未重叠时校验文本一致；对不上则只在 indexOf 唯一命中时采纳，否则返回 null
+  // （调用方据此清除选区并提示「文档已大幅改动」）
 }
 ```
 
-- **调用点**：`applyContent(nextContent, caret, { fromAgent: true })` 内部，顺序为「覆盖正文 → `remapSelection` → `draftVersion.value += 1`」。放错顺序会导致下一轮发送带旧坐标。
-- 后端**零改动**：`diff_proposal.blocks` 已含 `old_range` / `new_range`，重映射纯前端计算。
+**`delta` 的算法（T15 修正，容易漏）**：`diff.py:151-152` 用 `'\n\n'.join(slice)` 构造块文本，
+所以 `old_text` / `new_text` **不含**与左右邻居之间的那个分隔符。
+
+| 块类型 | 旧侧段数 | 新侧段数 | `delta` |
+| --- | --- | --- | --- |
+| `replace` | n > 0 | m > 0 | `len(new_text) - len(old_text)`（内部分隔符已含在文本里） |
+| `insert` | 0 | m > 0 | `len(new_text) + 2` |
+| `delete` | n > 0 | 0 | `-len(old_text) - 2` |
+
+少算这 2 个字符，`insert` / `delete` 之后的选区会偏 2 格：要么靠 `indexOf` 兜回来但
+`updated` 被误标成 `true`（输入区无端亮「已更新」），要么直接判不可靠把选区清掉。
+
+- **调用点**：`applyContent(nextContent, caret, { fromAgent: true })` 内部，顺序为「`undo.capture` → 覆盖正文 → `remapSelection` → `draftVersion.value += 1`」。放错顺序会导致下一轮发送带旧坐标。
+- 后端**零改动**：`diff_proposal.blocks` 已含 `old_range` / `new_range` 与 `old_text` / `new_text`，重映射纯前端计算。
+- 回归护栏：`frontend/scripts/check-remap.mjs`（零依赖，`node scripts/check-remap.mjs`，20 条断言）。
 
 **组件契约变化**
 

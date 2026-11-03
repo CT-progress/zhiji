@@ -1,15 +1,19 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
-  ArrowLeft, Check, CircleStop, Copy, Download, FileText, Library, LoaderCircle,
-  MessageSquareText, NotebookPen, PenLine, Plus, RotateCcw, Save, Search, Sparkles,
-  ChevronDown, Layers, Play,
+  ArrowLeft, Check, Download, FileText, Library, LoaderCircle,
+  NotebookPen, PenLine, Plus, RotateCcw, Save, Search,
+  Layers, Play,
   Trash2, X,
 } from 'lucide-vue-next'
-import { api, streamSSE } from '../lib/api.js'
+import { api } from '../lib/api.js'
 import AppSelect from '../components/AppSelect.vue'
 import { useSplit } from '../lib/useSplit.js'
 import { useUiStore } from '../stores/ui.js'
+import AgentPanel from './docs/AgentPanel.vue'
+import DiffOverlay from './docs/DiffOverlay.vue'
+import { useAgentUndo } from './docs/useAgentUndo.js'
+import { useDocSelection } from './docs/useDocSelection.js'
 
 const ui = useUiStore()
 
@@ -68,45 +72,42 @@ const batchSummary = ref(null)
 const batchPolling = ref(null)
 const batchError = ref('')
 
-const actionMeta = {
-  summarize: {
-    index: '01', label: '总结', short: '提炼结论与待确认问题',
-    instruction: '整理这份文档的核心结论、结构化要点和需要进一步确认的问题。',
-  },
-  ask: {
-    index: '02', label: '问答', short: '只依据当前正文回答',
-    instruction: '基于当前文档回答你的问题；模型会区分文档事实与推断，并直接给出答案。',
-  },
-  continue: {
-    index: '03', label: '续写', short: '顺着当前语气继续写',
-    instruction: '顺着正文当前的思路和语气自然续写 2–4 段，不重复已有内容。',
-  },
-  polish: {
-    index: '04', label: '润色', short: '优先处理当前选区',
-    instruction: '保持事实、观点和段落结构不变，改善表达、衔接与节奏。',
-  },
-}
-const assist = reactive({
-  action: 'summarize',
-  instruction: '',
-  output: '',
-  model: '',
-  error: '',
-  running: false,
-  stopped: false,
-  sourceContent: '',
-  selectionStart: 0,
-  selectionEnd: 0,
-  selectionText: '',
-  requestedAt: '',
-})
+/**
+ * 正文版本号（替代原 `editVersion`，设计 §7.5）。
+ * 每次正文变更 +1（用户键入、粘贴、agent 应用都算），随 run 请求发给后端，
+ * 并与 `diff_proposal.base_draft_version` 比对判断提案是否过期。
+ */
+const draftVersion = ref(0)
+/** 单槽位撤销（设计 §7.4） */
+const undo = useAgentUndo()
+/** 钉住的选区（跨多轮存活，设计 §7.6） */
+const {
+  pin: pinSelectionAt,
+  clear: clearPinnedSelection,
+  reset: resetDocSelection,
+  current: currentSelection,
+  remap: remapSelectionOnApply,
+} = useDocSelection()
+/** 传给面板的选区：优先钉住的，其次瞬时选区兜底（「选完立刻发」的场景） */
+const panelSelection = computed(() => currentSelection(draft.content, selection))
+/** Agent 面板引用（对比层的确认 / 拒绝 / 重新生成要转发给它） */
+const agentPanel = ref(null)
+/** 对比层是否打开 */
+const overlayOpen = ref(false)
+/** 对比层正在展示的提案 */
+const overlayProposal = ref(null)
+/** 最近一次应用给正文的提案（`applyContent` 里重映射选区要用） */
+let lastAppliedProposal = null
+
+/** 撤销条要传给面板的状态 */
+const undoState = computed(() => ({
+  canUndo: undo.canUndo(selectedId.value),
+  remainingMs: undo.remainingMs.value,
+}))
 
 let saveTimer = null
 let savePromise = null
-let editVersion = 0
 let loadVersion = 0
-let assistController = null
-let assistRunId = 0
 
 const filteredDocuments = computed(() => {
   const query = searchQuery.value.trim().toLowerCase()
@@ -141,7 +142,6 @@ const selectedNumber = computed(() => {
 const characterCount = computed(() => Array.from(draft.content || '').length)
 const lineCount = computed(() => (draft.content ? draft.content.split('\n').length : 1))
 const pageCount = computed(() => Math.max(1, Math.ceil(characterCount.value / 1200)))
-const currentAction = computed(() => actionMeta[assist.action])
 const saveState = computed(() => {
   if (saving.value) return { text: '正在写入档案', cls: 'saving' }
   if (dirty.value) return { text: '有未保存修改', cls: 'dirty' }
@@ -206,17 +206,12 @@ function applyDocument(doc) {
   })
   dirty.value = false
   lastSavedAt.value = doc.updated_at || null
-  assist.output = ''
-  assist.error = ''
-  assist.model = ''
-  assist.stopped = false
-  assist.selectionStart = 0
-  assist.selectionEnd = 0
-  assist.selectionText = ''
+  // 切文档：连「用户点过 ×」的意图一起复位，否则新文档里第一次选择会被吞掉
+  resetDocSelection()
   selection.start = 0
   selection.end = 0
   selection.text = ''
-  editVersion += 1
+  draftVersion.value += 1
   clearDeleteArm()
   clearReplaceWholeArm()
   nextTick(() => {
@@ -231,8 +226,7 @@ function resetEditor() {
   Object.assign(draft, { title: '', content: '', format: 'markdown' })
   dirty.value = false
   lastSavedAt.value = null
-  assist.output = ''
-  assist.error = ''
+  resetDocSelection()
 }
 
 async function refreshStats() {
@@ -295,7 +289,7 @@ function queueSave() {
 function markDirty() {
   if (!selectedId.value) return
   dirty.value = true
-  editVersion += 1
+  draftVersion.value += 1
   clearDeleteArm()
   queueSave()
 }
@@ -313,7 +307,7 @@ async function saveCurrent({ silent = false, keepalive = false } = {}) {
   }
 
   const docId = selectedId.value
-  const version = editVersion
+  const version = draftVersion.value
   const payload = {
     title: draft.title.trim() || '无标题文档',
     content: draft.content,
@@ -331,7 +325,7 @@ async function saveCurrent({ silent = false, keepalive = false } = {}) {
       if (selectedId.value === docId) {
         activeDoc.value = data.document
         lastSavedAt.value = data.document.updated_at
-        if (version === editVersion) {
+        if (version === draftVersion.value) {
           dirty.value = false
           draft.title = data.document.title || ''
           if (!silent) ui.showToast('文档已保存')
@@ -377,24 +371,95 @@ function captureSelection() {
   selection.text = draft.content.slice(selection.start, selection.end)
 }
 
+/**
+ * 编辑器 mouseup / keyup 时钉住选区（设计 §7.6）。
+ *
+ * 瞬时选区只在「选完立刻发」时有用——用户点进输入框后 textarea 的
+ * `selectionStart` 就归零了，多轮对话必须靠 `pinned`。
+ *
+ * @returns {void}
+ */
+function pinCurrentSelection() {
+  captureSelection()
+  if (selection.end <= selection.start) return
+  pinSelectionAt(selection.start, selection.end, draft.content, {
+    draftVersion: draftVersion.value,
+  })
+}
+
+/**
+ * 彻底清除选区：钉住的那份 + 瞬时的那份 + 编辑器里的高亮。
+ *
+ * 只清 `pinned` 不够——textarea 里还留着高亮，下一次 blur/keyup 会把瞬时选区
+ * 重新兜底上来，用户会觉得「点 × 没生效」。所以这里做三件事：
+ *
+ * 1. `clearPinnedSelection()` 把 `useDocSelection` 的 `dismissed` 置为 true
+ *    （`current()` 从此不再回退瞬时选区，即使编辑器里文字仍是选中的）；
+ * 2. 清空宿主持有的瞬时选区快照；
+ * 3. 把 textarea 的原生选区折叠成光标，视觉上的高亮一并消失。
+ *
+ * @returns {void}
+ */
+function clearSelectionEverywhere() {
+  clearPinnedSelection()
+  selection.start = 0
+  selection.end = 0
+  selection.text = ''
+  const element = contentInput.value
+  if (element && typeof element.setSelectionRange === 'function') {
+    const caret = Number(element.selectionEnd) || 0
+    element.setSelectionRange(caret, caret)
+  }
+}
+
 function focusEditor(position) {
   nextTick(() => {
     const element = contentInput.value
     if (!element) return
     element.focus()
-    const caret = Math.max(0, Math.min(Number(position || 0), draft.content.length))
-    element.setSelectionRange(caret, caret)
+    // 传 null / undefined 表示「只聚焦、不动光标」（例如撤销回滚后保持原位置）
+    if (position !== null && position !== undefined) {
+      const caret = Math.max(0, Math.min(Number(position) || 0, draft.content.length))
+      element.setSelectionRange(caret, caret)
+    }
     captureSelection()
     resizeEditor()
   })
 }
 
-function applyContent(nextContent, caret) {
-  draft.content = nextContent
-  markDirty()
+/**
+ * 覆盖正文。
+ *
+ * `fromAgent` 为 true 时走 Agent 应用的专用顺序（**顺序错了下一轮会带旧坐标**）：
+ * 「记录撤销快照 → 覆盖正文 → 重映射选区 → `draftVersion` 自增」。
+ *
+ * @param {string} nextContent 新正文
+ * @param {number|null} caret 光标位置
+ * @param {{fromAgent?: boolean}} [options] 选项
+ * @returns {void}
+ */
+function applyContent(nextContent, caret, { fromAgent = false } = {}) {
+  const before = draft.content
+  let nextCaret = caret
+  if (fromAgent) {
+    undo.capture({ docId: selectedId.value, before, after: nextContent })
+    draft.content = nextContent
+    const applied = lastAppliedProposal
+    if (applied) {
+      const remapped = remapSelectionOnApply(applied.blocks, before, nextContent, applied.mode)
+      if (remapped) nextCaret = remapped.end
+      else ui.showToast('文档已大幅改动，选区已清除')
+    } else {
+      clearPinnedSelection()
+    }
+    markDirty()
+  } else {
+    draft.content = nextContent
+    markDirty()
+  }
   nextTick(() => {
     resizeEditor()
-    focusEditor(caret)
+    focusEditor(nextCaret)
   })
 }
 
@@ -624,147 +689,152 @@ async function createDocument() {
   }
 }
 
-function setAction(action) {
-  assist.action = action
-  assist.error = ''
-  if (action !== 'ask') assist.instruction = assist.instruction.trim()
-}
-
-async function runAssist(action = assist.action) {
-  if (!selectedId.value) {
-    ui.showToast('请先新建或打开一篇文档')
-    return
-  }
-  if (!draft.content.trim()) {
-    ui.showToast('文档还是空的，请先写一点内容')
-    return
-  }
-  if (assist.running) stopAssist()
-  if (action === 'ask' && !assist.instruction.trim()) {
-    ui.showToast('请先输入要问文档的问题')
-    return
-  }
-
-  selectAction(action)
-  captureSelection()
-  const sourceContent = draft.content
-  const initialSelection = selection.text.trim() ? { ...selection } : null
-  assist.sourceContent = sourceContent
-  assist.selectionStart = initialSelection?.start || 0
-  assist.selectionEnd = initialSelection?.end || 0
-  assist.selectionText = initialSelection?.text || ''
-  const runId = ++assistRunId
-  assist.output = ''
-  assist.model = ''
-  assist.error = ''
-  assist.stopped = false
-  assist.running = true
-  assist.requestedAt = new Date().toISOString()
-
-  const controller = new AbortController()
-  assistController = controller
-  const payload = {
-    action,
-    instruction: assist.instruction.trim(),
-    content: sourceContent,
-    selection: action === 'polish' ? (initialSelection?.text || '') : '',
-  }
-
+/**
+ * 把 Agent 写回后的正文拉回来并落进编辑器。
+ *
+ * 为什么重新 `GET` 而不是本地套用 diff：`new_content` 可能上百 KB，塞进 SSE 会撑爆
+ * 事件帧；`GET /api/docs/{id}` 是既有契约，也是唯一真相源（设计 §5.2）。
+ *
+ * @param {object} proposal 刚被确认的提案
+ * @returns {Promise<void>}
+ */
+async function onAgentApplyDiff(proposal) {
+  if (!selectedId.value) return
+  const docId = selectedId.value
   try {
-    await streamSSE(
-      `/api/docs/${encodeURIComponent(selectedId.value)}/assist/stream`,
-      payload,
-      (event) => {
-        if (runId !== assistRunId) return
-        if (event.meta) assist.model = event.meta.model || ''
-        if (typeof event.delta === 'string') assist.output += event.delta
-        if (event.error) assist.error = event.error.message || '模型调用失败'
-      },
-      { signal: controller.signal },
-    )
-  } catch (error) {
-    if (runId !== assistRunId) return
-    if (error?.name === 'AbortError' || controller.signal.aborted) {
-      assist.stopped = true
-    } else {
-      assist.error = error?.message || '生成失败，请重试'
+    const data = await api(`/api/docs/${encodeURIComponent(docId)}`)
+    if (selectedId.value !== docId) return
+    const doc = data.document || {}
+    const nextContent = typeof doc.content === 'string' ? doc.content : ''
+    if (nextContent === draft.content) {
+      ui.showToast('没有检测到正文变化，修改可能没有写入')
+      return
     }
+    lastAppliedProposal = proposal || null
+    applyContent(nextContent, null, { fromAgent: true })
+    replaceSummary(doc)
+    activeDoc.value = doc
+    lastSavedAt.value = doc.updated_at || lastSavedAt.value
+    dirty.value = false
+    ui.showToast('已应用 AI 修改，10 秒内可撤销')
+  } catch (error) {
+    ui.showToast('读取正文失败：' + error.message)
   } finally {
-    if (runId !== assistRunId) return
-    if (assistController === controller) assistController = null
-    assist.running = false
+    lastAppliedProposal = null
   }
 }
 
-function selectAction(action) {
-  assist.action = action
+/**
+ * 撤销条：回到应用前的正文。
+ *
+ * 用户在中间手改过（`draft.content !== snapshot.after`）时二次确认，
+ * 确认后**连手动修改一起丢弃**（设计 §7.4 / §13-4）。
+ *
+ * @returns {void}
+ */
+function onAgentUndo() {
+  const snapshot = undo.peek()
+  if (!snapshot) return
+  if (draft.content !== snapshot.after) {
+    const confirmed = window.confirm('正文已被手动修改，撤销会一并丢弃这些修改。确定撤销？')
+    if (!confirmed) return
+  }
+  const taken = undo.take()
+  if (!taken) return
+  clearSelectionEverywhere()
+  applyContent(taken.before, null)
+  ui.showToast('已撤销 AI 修改')
 }
 
-function stopAssist() {
-  if (!assist.running) return
-  assistController?.abort()
-  assist.stopped = true
+/**
+ * 打开覆盖编辑区的对比层。
+ *
+ * @param {object} proposal 提案
+ * @returns {void}
+ */
+function openDiffOverlay(proposal) {
+  if (!proposal) return
+  overlayProposal.value = proposal
+  overlayOpen.value = true
 }
 
-function insertAssistOutput() {
-  if (!assist.output.trim()) return
-  const caret = contentInput.value?.selectionStart ?? selection.start
-  const next = draft.content.slice(0, caret) + assist.output + draft.content.slice(caret)
-  applyContent(next, caret + assist.output.length)
-  ui.showToast('已插入光标位置')
+/**
+ * 对比层：确认应用。真正的 `/decision` 请求在面板里发，写完再回传 `apply-diff`。
+ *
+ * @returns {Promise<void>}
+ */
+async function onOverlayConfirm() {
+  overlayOpen.value = false
+  if (agentPanel.value) await agentPanel.value.confirmApply()
 }
 
-function replaceAssistSelection() {
-  if (!assist.output.trim()) return
-  if (draft.content !== assist.sourceContent) {
-    ui.showToast('正文在生成期间已变化，请复制结果或重新生成')
-    return
-  }
-  if (!assist.selectionText || assist.selectionEnd <= assist.selectionStart) {
-    ui.showToast('生成前没有选中文本，请改为插入或替换全文')
-    return
-  }
-  const next =
-    draft.content.slice(0, assist.selectionStart) +
-    assist.output +
-    draft.content.slice(assist.selectionEnd)
-  applyContent(next, assist.selectionStart + assist.output.length)
-  ui.showToast('已替换生成前的选区')
+/**
+ * 对比层：拒绝。让 agent 追问方向，不自动重试同一个改法（设计 §5.3）。
+ *
+ * @returns {Promise<void>}
+ */
+async function onOverlayReject() {
+  overlayOpen.value = false
+  if (agentPanel.value) await agentPanel.value.rejectApply()
 }
 
-function replaceAssistWhole() {
-  if (!assist.output.trim()) return
-  if (draft.content !== assist.sourceContent) {
-    ui.showToast('正文在生成期间已变化，请复制结果或重新生成')
-    return
-  }
-  if (!replaceWholeArmed.value) {
-    replaceWholeArmed.value = true
-    replaceWholeTimer.value = setTimeout(clearReplaceWholeArm, 3200)
-    return
-  }
-  clearReplaceWholeArm()
-  applyContent(assist.output, assist.output.length)
-  ui.showToast('已用生成结果替换全文')
+/**
+ * 对比层：重新生成。
+ *
+ * @returns {Promise<void>}
+ */
+async function onOverlayRegenerate() {
+  overlayOpen.value = false
+  if (agentPanel.value) await agentPanel.value.regenerate()
 }
 
-async function copyAssistOutput() {
-  if (!assist.output) return
-  try {
-    await navigator.clipboard.writeText(assist.output)
-    ui.showToast('已复制生成结果')
-  } catch {
-    const fallback = window.document.createElement('textarea')
-    fallback.value = assist.output
-    fallback.style.position = 'fixed'
-    fallback.style.left = '-9999px'
-    window.document.body.appendChild(fallback)
-    fallback.select()
-    const copied = window.document.execCommand('copy')
-    fallback.remove()
-    ui.showToast(copied ? '已复制生成结果' : '复制失败，请手动选择')
-  }
+/**
+ * 对比层是否过期：提案的 base 版本 ≠ 当前正文版本（设计 §7.5）。
+ * 比对只在前端做——后端不知道用户此刻的编辑器状态。
+ */
+const overlayStale = computed(() => {
+  const proposal = overlayProposal.value
+  if (!proposal) return false
+  return (Number(proposal.base_draft_version) || 0) !== draftVersion.value
+})
+
+/**
+ * 产物卡点击：M1 只提示不跳转，保持其它工作区零改动。
+ *
+ * @param {{kind: string, id: string}} payload 产物
+ * @returns {void}
+ */
+function onAgentOpenArtifact(payload = {}) {
+  const labels = { note: '笔记', todo: '待办', knowledge: '知识库资料' }
+  const label = labels[payload.kind] || '产物'
+  ui.showToast(payload.id ? `已生成${label}，可去对应工作区查看` : `已生成${label}`)
 }
+
+/**
+ * 拒绝提案后的提示（agent 会追问方向，不自动重试，设计 §5.3）。
+ *
+ * @returns {void}
+ */
+function onAgentRejectDiff() {
+  ui.showToast('已拒绝这次修改，可以告诉我换个方向')
+}
+
+/**
+ * 重新生成提案后的提示。
+ *
+ * @returns {void}
+ */
+function onAgentRegenerate() {
+  ui.showToast('已基于当前正文重新生成')
+}
+
+// 切文档：选区钉住、撤销槽位、对比层全部作废（设计 §7.4 / §7.6）
+watch(selectedId, () => {
+  clearPinnedSelection()
+  undo.clear()
+  overlayOpen.value = false
+  overlayProposal.value = null
+})
 
 function isTypingTarget(target) {
   return target instanceof HTMLElement &&
@@ -783,14 +853,10 @@ function onKeydown(event) {
     saveCurrent()
     return
   }
-  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-    event.preventDefault()
-    runAssist(assist.action)
-    return
-  }
+  // Ctrl+Enter 由 AgentPanel 自己处理（它知道输入框有没有内容），这里不再拦截
   if (event.altKey && ['1', '2', '3'].includes(event.key)) {
     event.preventDefault()
-    mobilePane.value = ['library', 'editor', 'assist'][Number(event.key) - 1]
+    mobilePane.value = ['library', 'editor', 'panel'][Number(event.key) - 1]
     return
   }
   if (event.key === '/' && !isTypingTarget(event.target)) {
@@ -811,7 +877,6 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  assistController?.abort()
   if (saveTimer) clearTimeout(saveTimer)
   if (deleteArmedTimer.value) clearTimeout(deleteArmedTimer.value)
   if (replaceWholeTimer.value) clearTimeout(replaceWholeTimer.value)
@@ -871,7 +936,7 @@ onBeforeUnmount(() => {
       <button type="button" :class="{ active: mobilePane === 'editor' }" @click="mobilePane = 'editor'">
         <span>02</span>编辑
       </button>
-      <button type="button" :class="{ active: mobilePane === 'assist' }" @click="mobilePane = 'assist'">
+      <button type="button" :class="{ active: mobilePane === 'panel' }" @click="mobilePane = 'panel'">
         <span>03</span>AI
       </button>
     </nav>
@@ -1048,8 +1113,8 @@ onBeforeUnmount(() => {
                 aria-label="文档正文"
                 @input="markDirty(); resizeEditor()"
                 @select="captureSelection"
-                @keyup="captureSelection"
-                @mouseup="captureSelection"
+                @keyup="pinCurrentSelection"
+                @mouseup="pinCurrentSelection"
                 @blur="captureSelection"
               ></textarea>
 
@@ -1084,6 +1149,19 @@ onBeforeUnmount(() => {
             <button type="button" @click="openCreate('knowledge')"><Library :size="15" />从知识库取材</button>
           </div>
         </div>
+
+        <!-- Agent 对比层：position:absolute 覆盖整个编辑区，关闭即卸载，正文一字未动 -->
+        <DiffOverlay
+          :open="overlayOpen"
+          :blocks="overlayProposal ? overlayProposal.blocks : []"
+          :stats="overlayProposal ? overlayProposal.stats : {}"
+          :mode="overlayProposal ? overlayProposal.mode : 'blocks'"
+          :stale="overlayStale"
+          @confirm="onOverlayConfirm"
+          @reject="onOverlayReject"
+          @regenerate="onOverlayRegenerate"
+          @close="overlayOpen = false"
+        />
       </main>
 
       <button
@@ -1096,116 +1174,22 @@ onBeforeUnmount(() => {
         @keydown.right.prevent="nudgeSplit('right', -16)"
       ><span></span></button>
 
-      <aside class="docs-assist-rail">
-        <div class="docs-assist-head">
-          <div>
-            <span class="docs-kicker">CO-WRITING CONSOLE</span>
-            <h2>协作操作轨</h2>
-          </div>
-          <span class="docs-ai-live" :class="{ busy: assist.running }"><i></i>{{ assist.running ? 'STREAMING' : 'READY' }}</span>
-        </div>
-
-        <div class="docs-action-grid">
-          <button
-            v-for="(meta, key) in actionMeta"
-            :key="key"
-            type="button"
-            :class="{ active: assist.action === key }"
-            :disabled="!activeDoc"
-            @click="setAction(key)"
-          >
-            <span>{{ meta.index }}</span>
-            <strong>{{ meta.label }}</strong>
-            <small>{{ meta.short }}</small>
-          </button>
-        </div>
-
-        <div class="docs-assist-brief">
-          <div class="docs-brief-label">
-            <Sparkles :size="13" />
-            <span>{{ currentAction.label }}任务</span>
-            <small>{{ currentAction.index }}</small>
-          </div>
-          <p>{{ currentAction.instruction }}</p>
-
-          <label v-if="assist.action === 'ask'" class="docs-instruction">
-            <span>要问文档的问题 <b>必填</b></span>
-            <textarea v-model="assist.instruction" rows="3" maxlength="4000" placeholder="例如：这份方案最关键的三个风险是什么？"></textarea>
-          </label>
-          <label v-else-if="assist.action === 'continue'" class="docs-instruction">
-            <span>续写方向 <b>可选</b></span>
-            <textarea v-model="assist.instruction" rows="2" maxlength="4000" placeholder="例如：继续写到下一阶段，但不要给出最终结论。"></textarea>
-          </label>
-          <label v-else-if="assist.action === 'polish'" class="docs-instruction">
-            <span>润色要求 <b>可选</b></span>
-            <textarea v-model="assist.instruction" rows="2" maxlength="4000" placeholder="例如：更克制，删掉重复表达。"></textarea>
-            <small class="docs-selection-hint">
-              <template v-if="selection.text">{{ selection.text.length }} 字选区将被优先润色</template>
-              <template v-else>未选中文本时，将润色当前全文</template>
-            </small>
-          </label>
-          <div v-else class="docs-summary-brief">
-            <span>输出结构</span>
-            <div><b>01</b>一句话结论</div>
-            <div><b>02</b>3–6 个要点</div>
-            <div><b>03</b>待确认问题</div>
-          </div>
-        </div>
-
-        <div class="docs-assist-output">
-          <div class="docs-output-head">
-            <span><MessageSquareText :size="13" />生成结果</span>
-            <span v-if="assist.model" class="docs-model-name">{{ assist.model }}</span>
-            <span v-else class="docs-model-name">DRAFT-AWARE</span>
-          </div>
-
-          <div v-if="assist.running && !assist.output" class="docs-thinking">
-            <span><i></i><i></i><i></i></span>
-            <strong>正在读取正文并组织结果</strong>
-            <small>当前未落盘内容也会一并送入模型</small>
-          </div>
-          <div v-else-if="assist.output" class="docs-output-body">
-            <pre>{{ assist.output }}</pre>
-            <span v-if="assist.running" class="docs-cursor"></span>
-          </div>
-          <div v-else-if="assist.error" class="docs-output-error">
-            <strong>生成中断</strong>
-            <p>{{ assist.error }}</p>
-            <button type="button" @click="runAssist(assist.action)">重试</button>
-          </div>
-          <div v-else class="docs-output-empty">
-            <Sparkles :size="20" />
-            <strong>选择一项协作动作</strong>
-            <p>总结、问答、续写或润色。结果会停在操作台，由你决定是否写回正文。</p>
-          </div>
-
-          <div v-if="assist.stopped && !assist.running" class="docs-stopped-note">已停止接收新的生成内容</div>
-        </div>
-
-        <div class="docs-assist-actions">
-          <button v-if="assist.running" class="docs-run stop" type="button" @click="stopAssist">
-            <CircleStop :size="15" />停止生成
-          </button>
-          <button v-else class="docs-run" type="button" :disabled="!activeDoc" @click="runAssist(assist.action)">
-            <Sparkles :size="15" />执行 {{ currentAction.label }}
-            <kbd>Ctrl ↵</kbd>
-          </button>
-
-          <div v-if="assist.output && !assist.running" class="docs-output-actions">
-            <button type="button" @click="insertAssistOutput"><Plus :size="12" />插入光标</button>
-            <button type="button" :disabled="!assist.selectionText" @click="replaceAssistSelection"><Check :size="12" />替换选区</button>
-            <button type="button" :class="{ armed: replaceWholeArmed }" @click="replaceAssistWhole"><RotateCcw :size="12" />{{ replaceWholeArmed ? '再次确认' : '替换全文' }}</button>
-            <button type="button" @click="copyAssistOutput"><Copy :size="12" />复制</button>
-            <button type="button" @click="runAssist(assist.action)"><RotateCcw :size="12" />重试</button>
-          </div>
-        </div>
-
-        <footer class="docs-assist-foot">
-          <span>{{ activeSourceLabel }}</span>
-          <span>{{ formatNumber(stats.sources) }} 次取材</span>
-          <span>Alt+3 打开</span>
-        </footer>
-      </aside>
+      <AgentPanel
+        ref="agentPanel"
+        :doc-id="selectedId"
+        :doc-title="draft.title"
+        :content="draft.content"
+        :draft-version="draftVersion"
+        :selection="panelSelection"
+        :undo-state="undoState"
+        @open-diff="openDiffOverlay"
+        @clear-selection="clearSelectionEverywhere"
+        @apply-diff="onAgentApplyDiff"
+        @reject-diff="onAgentRejectDiff"
+        @regenerate="onAgentRegenerate"
+        @open-artifact="onAgentOpenArtifact"
+        @undo="onAgentUndo"
+      />
     </div>
 
     <div v-if="createOpen" class="docs-modal-layer" @click.self="createOpen = false">
@@ -1392,8 +1376,7 @@ onBeforeUnmount(() => {
 }
 
 .docs-register,
-.docs-editor-pane,
-.docs-assist-rail {
+.docs-editor-pane {
   min-width: 0;
   min-height: 0;
   border: 1px solid var(--border-soft);
@@ -1401,8 +1384,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 .docs-register { display: flex; flex-direction: column; border-radius: var(--r-lg); box-shadow: var(--hi-edge), var(--elev-1); }
-.docs-pane-head,
-.docs-assist-head {
+.docs-pane-head {
   flex: none;
   min-height: 63px;
   padding: 13px 13px 11px;
@@ -1412,8 +1394,7 @@ onBeforeUnmount(() => {
   gap: 8px;
   border-bottom: 1px solid var(--border-soft);
 }
-.docs-pane-head h2,
-.docs-assist-head h2 { margin: 3px 0 0; font-size: 14px; font-weight: 650; line-height: 1.2; }
+.docs-pane-head h2 { margin: 3px 0 0; font-size: 14px; font-weight: 650; line-height: 1.2; }
 .docs-new-btn {
   width: 36px;
   height: 36px;
@@ -1446,8 +1427,7 @@ onBeforeUnmount(() => {
 .docs-source-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 11px; color: var(--text); }
 .docs-search input::placeholder,
 .docs-source-search input::placeholder { color: var(--faint); }
-.docs-search kbd,
-.docs-run kbd {
+.docs-search kbd {
   padding: 1px 4px;
   border: 1px solid var(--border);
   border-radius: 3px;
@@ -1660,138 +1640,6 @@ onBeforeUnmount(() => {
 }
 .docs-empty-actions button:hover { border-color: var(--accent); color: var(--accent); }
 .docs-empty-actions button.primary { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
-.docs-assist-rail { display: flex; flex-direction: column; border-radius: var(--r-lg); background: var(--sidebar); box-shadow: var(--hi-edge), var(--elev-1); }
-.docs-assist-head { min-height: 63px; }
-.docs-ai-live { display: flex; align-items: center; gap: 5px; color: var(--accent); font: 10px/1 Consolas, "Courier New", monospace; letter-spacing: 0.06em; }
-.docs-ai-live i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
-.docs-ai-live.busy { color: var(--warn); }
-.docs-ai-live.busy i { animation: docs-pulse 0.9s infinite; }
-.docs-action-grid {
-  flex: none;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
-  padding: 9px;
-  border-bottom: 1px solid var(--border-soft);
-}
-.docs-action-grid button {
-  min-width: 0;
-  min-height: 62px;
-  display: grid;
-  grid-template-columns: 18px minmax(0, 1fr);
-  grid-template-rows: auto auto;
-  column-gap: 5px;
-  align-content: center;
-  padding: 8px;
-  border: 1px solid var(--border-soft);
-  border-radius: 4px;
-  text-align: left;
-  color: var(--muted);
-  transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
-}
-.docs-action-grid button:hover:not(:disabled) { background: var(--surface); border-color: var(--border); }
-.docs-action-grid button.active { border-color: rgba(55, 179, 148, 0.65); background: rgba(55, 179, 148, 0.09); color: var(--text); }
-.docs-action-grid button:disabled { opacity: 0.38; cursor: default; }
-.docs-action-grid button > span { grid-row: 1 / 3; color: var(--faint); font: 10px/1.2 Consolas, "Courier New", monospace; }
-.docs-action-grid button.active > span { color: var(--accent); }
-.docs-action-grid strong { font-size: 11px; font-weight: 600; }
-.docs-action-grid small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font-size: 10px; }
-.docs-assist-brief { flex: none; padding: 11px; border-bottom: 1px solid var(--border-soft); }
-.docs-brief-label { display: flex; align-items: center; gap: 5px; color: var(--info); font-size: 10px; }
-.docs-brief-label span { flex: 1; }
-.docs-brief-label small { color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; }
-.docs-assist-brief > p { margin: 7px 0 0; color: var(--faint); font-size: 10px; line-height: 1.55; }
-.docs-instruction { display: flex; flex-direction: column; gap: 5px; margin-top: 9px; }
-.docs-instruction > span { display: flex; justify-content: space-between; color: var(--muted); font-size: 10px; }
-.docs-instruction > span b { color: var(--faint); font-size: 10px; font-weight: 400; }
-.docs-instruction textarea {
-  width: 100%;
-  min-height: 52px;
-  resize: vertical;
-  padding: 7px 8px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  outline: 0;
-  background: var(--bg);
-  color: var(--text);
-  font-size: 10px;
-  line-height: 1.55;
-}
-.docs-instruction textarea:focus { border-color: rgba(55, 179, 148, 0.35); }
-.docs-instruction textarea::placeholder { color: var(--faint); }
-.docs-selection-hint { color: var(--faint); font-size: 10px; }
-.docs-summary-brief { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px; margin-top: 9px; }
-.docs-summary-brief > span { grid-column: 1 / -1; color: var(--faint); font-size: 10px; }
-.docs-summary-brief div { padding: 6px; border: 1px solid var(--border-soft); border-radius: 3px; color: var(--muted); font-size: 10px; }
-.docs-summary-brief b { display: block; margin-bottom: 2px; color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; }
-.docs-assist-output {
-  flex: 1;
-  min-height: 150px;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background:
-    linear-gradient(rgba(255, 255, 255, 0.018) 1px, transparent 1px),
-    var(--sidebar);
-  background-size: 100% 24px;
-}
-.docs-output-head {
-  flex: none;
-  height: 28px;
-  padding: 0 10px;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  border-bottom: 1px solid var(--border-soft);
-  color: var(--faint);
-  font-size: 10px;
-}
-.docs-output-head > span:first-child { display: flex; align-items: center; gap: 5px; flex: 1; }
-.docs-model-name { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; text-transform: uppercase; }
-.docs-thinking { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 18px; text-align: center; color: var(--faint); }
-.docs-thinking > span { display: flex; gap: 3px; margin-bottom: 3px; }
-.docs-thinking i { width: 4px; height: 14px; background: var(--accent); animation: docs-wave 1s infinite ease-in-out; }
-.docs-thinking i:nth-child(2) { animation-delay: 0.12s; }
-.docs-thinking i:nth-child(3) { animation-delay: 0.24s; }
-.docs-thinking strong { color: var(--muted); font-size: 11px; font-weight: 500; }
-.docs-thinking small { font-size: 10px; }
-.docs-output-body { flex: 1; overflow: auto; padding: 11px; position: relative; }
-.docs-output-body pre { margin: 0; color: #c6c6c3; font: 10px/1.75 "Iowan Old Style", "Source Han Serif SC", "Noto Serif SC", "Songti SC", serif; white-space: pre-wrap; word-break: break-word; }
-.docs-cursor { display: inline-block; width: 5px; height: 12px; vertical-align: -2px; background: var(--accent); animation: docs-blink 0.85s steps(1) infinite; }
-.docs-output-empty { flex: 1; padding: 22px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; text-align: center; color: var(--faint); }
-.docs-output-empty svg { color: rgba(55, 179, 148, 0.35); }
-.docs-output-empty strong { color: var(--muted); font-size: 11px; font-weight: 500; }
-.docs-output-empty p { max-width: 220px; margin: 0; font-size: 10px; line-height: 1.65; }
-.docs-output-error { flex: 1; padding: 18px; color: rgba(239, 68, 68, 0.5); }
-.docs-output-error strong { font-size: 11px; }
-.docs-output-error p { margin: 6px 0 10px; font-size: 10px; line-height: 1.55; }
-.docs-output-error button { padding: 4px 8px; border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 3px; color: var(--danger); font-size: 11px; }
-.docs-stopped-note { flex: none; padding: 5px 10px; border-top: 1px solid var(--border-soft); color: var(--warn); font-size: 10px; }
-.docs-assist-actions { flex: none; padding: 8px; border-top: 1px solid var(--border-soft); background: var(--panel); }
-.docs-run {
-  width: 100%;
-  min-height: 34px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  border: 1px solid var(--accent);
-  border-radius: 4px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 10px;
-}
-.docs-run:hover:not(:disabled) { background: rgba(55, 179, 148, 0.22); }
-.docs-run:disabled { opacity: 0.4; }
-.docs-run kbd { margin-left: auto; margin-right: 5px; border-color: rgba(55, 179, 148, 0.25); color: rgba(55, 179, 148, 0.65); }
-.docs-run.stop { border-color: rgba(232, 178, 75, 0.55); background: rgba(232, 178, 75, 0.08); color: var(--warn); }
-.docs-output-actions { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 6px; }
-.docs-output-actions button { min-height: 32px; padding: 0 6px; display: inline-flex; align-items: center; gap: 3px; border: 1px solid var(--border-soft); border-radius: 3px; color: var(--faint); font-size: 11px; }
-.docs-output-actions button:hover:not(:disabled) { color: var(--text); border-color: var(--border); background: var(--surface); }
-.docs-output-actions button:disabled { opacity: 0.3; }
-.docs-output-actions button.armed { border-color: rgba(232, 178, 75, 0.5); color: var(--warn); }
-.docs-assist-foot { flex: none; height: 25px; padding: 0 9px; display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--border-soft); color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; }
-.docs-assist-foot span:first-child { flex: 1; }
 
 .docs-modal-layer {
   position: fixed;
@@ -1868,17 +1716,12 @@ onBeforeUnmount(() => {
 .spin { animation: docs-spin 0.9s linear infinite; }
 @keyframes docs-spin { to { transform: rotate(360deg); } }
 @keyframes docs-pulse { 50% { opacity: 0.35; } }
-@keyframes docs-wave { 0%, 100% { height: 6px; opacity: 0.35; } 50% { height: 16px; opacity: 1; } }
-@keyframes docs-blink { 50% { opacity: 0; } }
 @media (max-width: 1240px) and (min-width: 921px) {
   .docs-body { grid-template-columns: var(--split-l, 224px) 10px minmax(0, 1fr) 10px var(--split-r, 288px); padding-left: 8px; padding-right: 8px; }
   .docs-top-metrics { display: none; }
   .docs-paper { padding: 28px 36px 24px 54px; }
   .docs-paper-title { font-size: 27px; }
   .docs-editor-caption-meta span:nth-child(2) { display: none; }
-  .docs-action-grid small { display: none; }
-  .docs-action-grid button { min-height: 48px; grid-template-rows: auto; }
-  .docs-assist-foot span:nth-child(2) { display: none; }
 }
 
 @media (max-width: 920px) {
@@ -1918,10 +1761,13 @@ onBeforeUnmount(() => {
   .docs-body { display: block; padding: 7px 7px calc(var(--dock-h) + 8px); overflow: hidden; }
   .docs-register,
   .docs-editor-pane,
-  .docs-assist-rail { display: none; height: 100%; border-radius: 5px; }
+  .agent-panel { display: none; height: 100%; border-radius: 5px; }
   .docs-ws[data-pane="library"] .docs-register,
   .docs-ws[data-pane="editor"] .docs-editor-pane,
-  .docs-ws[data-pane="assist"] .docs-assist-rail { display: flex; }
+  .docs-ws[data-pane="panel"] .agent-panel { display: flex; }
+  /* AgentPanel 自带 scoped 样式，靠提高选择器权重压过它自己的 display:flex */
+  .docs-ws .docs-body .agent-panel { display: none; }
+  .docs-ws[data-pane="panel"] .docs-body .agent-panel { display: flex; }
   .docs-register-list { padding-bottom: 8px; }
   .docs-editor-caption { height: 37px; padding: 0 9px; }
   .docs-editor-caption-meta span:nth-child(2) { display: none; }
@@ -1934,11 +1780,6 @@ onBeforeUnmount(() => {
   .docs-paper-meta span:first-child { max-width: 54%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .docs-editor-status { gap: 8px; height: 28px; padding: 0 8px; }
   .docs-editor-status span:nth-of-type(2) { display: none; }
-  .docs-assist-rail { overflow: auto; }
-  .docs-assist-output { min-height: 220px; }
-  .docs-assist-actions { position: sticky; bottom: 0; z-index: 2; }
-  .docs-assist-foot { display: none; }
-  .docs-action-grid small { display: block; }
   .docs-create-types { padding-left: 12px; padding-right: 12px; }
   .docs-create-title,
   .docs-modal-head,
@@ -1971,6 +1812,5 @@ onBeforeUnmount(() => {
   .docs-modal-foot > span { display: none; }
   .docs-modal-foot { justify-content: flex-end; }
   .docs-source-list { min-height: 80px; }
-  .docs-output-actions button { flex: 1; justify-content: center; }
 }
 </style>
