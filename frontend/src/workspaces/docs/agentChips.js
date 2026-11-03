@@ -29,9 +29,10 @@ export const EVENT = Object.freeze({
 
 /**
  * 前端侧的「转待办」总开关（设计 §13-1 的双开关之一）。
- * 默认 `false`：用户拍板后改这一个常量即可上线，不需要改任何组件结构。
+ * 与后端 `agent_api.TODO_CHIP_ENABLED` 保持一致：M1 收尾已正式开启，5 个 chip 全部可见。
+ * 若需回退，前后端两处常量一起改回 `false` 即可。
  */
-export const TODO_CHIP_ENABLED = false
+export const TODO_CHIP_ENABLED = true
 
 /** 拼进模板的选区引文上限，避免 chip 一点就把整篇文档塞进输入框。 */
 export const SELECTION_QUOTE_LIMIT = 600

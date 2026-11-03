@@ -1017,3 +1017,30 @@ def test_system_prompt_default_now_is_today() -> None:
     prompt = build_agent_system_prompt(AgentState(run_id="r1"))
 
     assert today in prompt
+
+
+def test_system_prompt_regenerate_must_produce_diff_proposal() -> None:
+    """「重新生成 / 换个说法」必须导向 update_document 提案，而非文字复述（s8 真实缺口）。
+
+    真实模型在 story 8「换个更克制的说法再来一遍」时只调 read_document 后文本收尾、
+    不出 diff。根因是 prompt 没把「重做/换说法」归入「必须出 diff 提案」的动作。
+    这里守住这条纪律，避免回退。
+    """
+
+    state = AgentState(
+        run_id="r1",
+        doc_id="d1",
+        selection={
+            "start": 0,
+            "end": 5,
+            "text": "第一段。",
+            "block_index": 0,
+            "block_count": 4,
+        },
+    )
+    prompt = build_agent_system_prompt(state)
+
+    assert "重新生成" in prompt, "必须明确覆盖「重新生成」意图"
+    assert "再来一遍" in prompt, "必须明确覆盖「再来一遍」意图"
+    assert "update_document" in prompt, "重做仍要走 update_document 出提案"
+    assert "新的" in prompt, "重做要产出「新的」提案，而不是复述"

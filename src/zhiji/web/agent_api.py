@@ -67,9 +67,10 @@ from zhiji.storage.agent_repository import (
 from zhiji.storage.doc_repository import DocRepository
 from zhiji.web.sse import stream_from_queue
 
-#: 第 5 个 chip（「转成待办」）的开关。M1 默认关闭：PRD 要求它可开关，开关值来自
-#: 前端偏好，后端只提供默认值，避免为了一个布尔值新增一张配置表。
-TODO_CHIP_ENABLED = False
+#: 第 5 个 chip（「转成待办」）的开关。PRD §13-1 要求它可开关：默认实现 5 个、
+#: 上线只改这一个常量。M1 收尾阶段正式开启，前端 `agentChips.js` 的 `TODO_CHIP_ENABLED`
+#: 同步置 True（双开关一致，避免后端开、前端关的错位）。
+TODO_CHIP_ENABLED = True
 
 #: run 终态里「有结果」的那一类：``truncated`` 也算成功（模型给了答案，只是被预算截断）
 _SUCCEEDED_STATUSES = frozenset({"succeeded", "truncated"})

@@ -291,7 +291,7 @@ def test_config_endpoint(client: TestClient) -> None:
     response = client.get("/api/agent/config", headers=_headers(token))
     assert response.status_code == 200
     payload = response.json()
-    assert payload["todo_chip"] is False
+    assert payload["todo_chip"] is True
     assert payload["max_steps"] == 8
     assert payload["model"] == MODEL_NAME
 
@@ -302,7 +302,7 @@ def test_config_without_model(bare_client: TestClient) -> None:
     _, token = _register_and_login(bare_client, "bare-user")
     payload = bare_client.get("/api/agent/config", headers=_headers(token)).json()
     assert payload["model"] is None
-    assert payload["todo_chip"] is False
+    assert payload["todo_chip"] is True
 
 
 def test_run_without_model_returns_400(bare_client: TestClient) -> None:

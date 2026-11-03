@@ -503,6 +503,35 @@ def test_resume_rejected_tool_result_has_readable_reason(
     assert _doc_content(database, doc_id) == SAMPLE_DOC
 
 
+def test_sequential_runs_reproduce_diff_proposal(
+    registry: ToolRegistry, doc_id: str
+) -> None:
+    """故事 8/9「连续两轮」的可运行补验：同一文档未确认首轮提案时，第二轮仍能产出新 diff 提案。
+
+    真机故事 8/9 的核心是两个独立 run 共享同一文档、各自都能拿到提案；这里用确定性
+    FakeLLM 把「重新生成 = 重发同一 goal」压成可断言的单元路径：第一轮挂起、不确认，
+    第二轮换一种改法再跑，两者都必须产出 ``diff_proposal``。文档状态透传由 apply 路径
+    （``test_resume_approved_applies_change``）单独覆盖，此处只验证「重跑不死、有提案」。
+    """
+
+    # 第一轮：产出提案并挂起（不确认，模拟用户还在挑版本）
+    llm1 = FakeLLM([_update_reply("改写后的第一段。")])
+    runtime = _runtime(llm1, registry)
+    state1 = _state(doc_id)
+    events1 = list(runtime.run(state1))
+    assert EventType.DIFF_PROPOSAL.value in _types(events1)
+    assert state1.pending is not None
+    assert state1.pending.proposal["stats"]["changed_blocks"] >= 1
+
+    # 第二轮：同文档、同目标、换一种改法（前端「重新生成」= 重发同一 goal）
+    llm2 = FakeLLM([_update_reply("换一种更克制的说法，第一段只留一句。")])
+    state2 = _state(doc_id)
+    events2 = list(_runtime(llm2, registry).run(state2))
+    assert EventType.DIFF_PROPOSAL.value in _types(events2)
+    assert state2.pending is not None
+    assert state2.pending.proposal["stats"]["changed_blocks"] >= 1
+
+
 def test_resume_without_pending_reports_conflict(
     registry: ToolRegistry, doc_id: str
 ) -> None:
