@@ -57,8 +57,8 @@ reminders       # 提醒
 calendar_events # 日历
 habits          # 习惯
 habit_logs      # 打卡记录
-doc_jobs        # ④ 文档批处理（未实现）
-media_batches   # ⑤ 批量媒体处理（未实现）
+doc_jobs        # ④ 文档批处理（已实现）
+media_batches   # ⑤ 批量媒体处理（已实现）
 ```
 
 ## 二、核心 API
@@ -108,7 +108,7 @@ GET    /api/knowledge/search?q=...&library_id=...&limit=12
 POST   /api/knowledge/ask/stream                         # SSE，带引用
 ```
 
-当前导入支持 `TXT / Markdown / CSV / JSON / HTML`；PDF、Word、PPT、Excel 返回明确的不支持提示。
+当前导入支持 `TXT / Markdown / CSV / JSON / HTML` 以及 `PDF / Word / PPT / Excel` 等二进制文档（解析为纯文本与 Markdown 并建立索引）。
 
 ### ④ 文档助手（已实现）
 
@@ -125,7 +125,7 @@ GET    /api/docs/{id}/export                  # Markdown / text 附件
 POST   /api/docs/{id}/assist/stream           # SSE，总结 / 问答 / 续写 / 润色
 ```
 
-当前为单文档同步闭环；批处理、复杂格式转换和 `POST /api/docs/jobs` 异步任务尚未实现。
+单文档协作与批量处理均已支持：批量转换走 `POST /api/docs/batch` 异步任务（`doc_jobs`），单篇 AI 操作仍走请求内 SSE。
 
 文档列表按 `updated_at` 倒序返回。创建时会保证同一用户作用域内的更新时间严格递增，因此即使系统时钟不前进或回拨，最新创建的文档仍稳定排在前面。
 

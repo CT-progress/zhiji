@@ -1147,7 +1147,7 @@ HTTP 侧：404 = run/doc 不存在或越权；409 = 状态冲突；422 = 参数�
 
 | # | 问题 | 采纳的答案 |
 | --- | --- | --- |
-| 1 | 第 5 个 chip「转待办」是否上线？ | **按 5 个实现，默认关闭**。`GET /api/agent/config` 返回 `todo_chip: false`，前端 `agentChips.js` 里 `TODO_CHIP_ENABLED` 双开关。用户拍板后改一个常量即可上线，不需要改代码结构 |
+| 1 | 第 5 个 chip「转待办」是否上线？ | **按 5 个实现，M1 收尾阶段已正式开启（默认开启）**。`GET /api/agent/config` 返回 `todo_chip: true`，前端 `agentChips.js` 里 `TODO_CHIP_ENABLED` 双开关同步为 `true`（见 `src/zhiji/web/agent_api.py`）。如需下线改一个常量即可，不需要改代码结构 |
 | 2 | 多意图 3 个写操作：逐次确认还是合并？ | **M1 逐次**（PRD 建议）。实现上无需额外设计：每次挂起一个 `pending`，`/decision` 后续跑会再次挂起。M2 再合并为一张卡 |
 | 3 | 工具轨迹默认展开还是折叠？ | **默认展开前 3 步，之后折叠为「… 还有 2 步」**。理由是演示叙事需要"看得见 agent 在思考"，但长轨迹全展开会把输入区挤出视口 |
 | 4 | 撤销时用户已手改文档，是否允许？ | **允许 + 二次确认**（PRD 建议）。实现：`draft.content !== snapshot.after` 时弹 `confirm` 提示「会一并丢弃你的手动修改」 |

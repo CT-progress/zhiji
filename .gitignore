@@ -35,3 +35,9 @@ node_modules/
 
 # Local AI assistant memory
 .workbuddy-ai/
+
+# 本地保留、不入库的开发过程草稿（设计/需求/接口笔记，个人参考用）
+docs/AGENT_EVOLUTION.md
+docs/PRD_DOCS_AGENT.md
+docs/AGENT_API.md
+docs/WORKBENCH_FRONTEND_PLAN.md
