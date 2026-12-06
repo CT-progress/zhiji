@@ -60,6 +60,7 @@ def document_to_dict(
         "source_type": row.source_type,
         "source_id": row.source_id,
         "original_file_available": bool(row.original_file_key),
+        "tags": json.loads(row.tags_json or "[]"),
         "chunk_count": chunk_count,
         "char_count": char_count or len(row.content_text),
         "created_at": _iso(row.created_at),
@@ -204,6 +205,7 @@ class KnowledgeRepository:
         source_type: str = "manual",
         source_id: str | None = None,
         original_file_key: str | None = None,
+        tags: list[str] | None = None,
     ) -> KnowledgeDocumentRow:
         row = KnowledgeDocumentRow(
             id=str(uuid4()),
@@ -220,6 +222,7 @@ class KnowledgeRepository:
             source_type=source_type,
             source_id=source_id,
             original_file_key=original_file_key,
+            tags_json=json.dumps(tags or [], ensure_ascii=False),
         )
         self.session.add(row)
         self.session.flush()

@@ -453,6 +453,7 @@ class KnowledgeDocumentRow(Base):
     size: Mapped[int] = mapped_column(Integer, default=0)
     content_text: Mapped[str] = mapped_column(Text, default="")
     content_markdown: Mapped[str] = mapped_column(Text, default="")
+    tags_json: Mapped[str] = mapped_column(Text, default="[]")
     status: Mapped[str] = mapped_column(String(20), default="indexed", index=True)
     error: Mapped[str] = mapped_column(Text, default="")
     #: 回流来源：manual / note / media / doc。配合 source_id 实现自动入库的幂等。
@@ -467,6 +468,34 @@ class KnowledgeDocumentRow(Base):
 
     def __repr__(self) -> str:
         return f"<KnowledgeDocumentRow id={self.id!r} title={self.title!r}>"
+
+
+class KnowledgeImportRow(Base):
+    __tablename__ = "knowledge_imports"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    library_id: Mapped[str] = mapped_column(
+        ForeignKey("knowledge_libraries.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True, default=None
+    )
+    filename: Mapped[str] = mapped_column(String(255))
+    title: Mapped[str] = mapped_column(String(240), default="")
+    mime_type: Mapped[str] = mapped_column(String(120), default="text/plain")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    content_text: Mapped[str] = mapped_column(Text, default="")
+    content_markdown: Mapped[str] = mapped_column(Text, default="")
+    tags_json: Mapped[str] = mapped_column(Text, default="[]")
+    status: Mapped[str] = mapped_column(String(20), default="parsing", index=True)
+    error_code: Mapped[str] = mapped_column(String(40), default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    original_file_key: Mapped[str | None] = mapped_column(String(80), default=None)
+    document_id: Mapped[str | None] = mapped_column(String(36), default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
 
 
 class KnowledgeChunkRow(Base):

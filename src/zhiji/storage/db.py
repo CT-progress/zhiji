@@ -131,6 +131,7 @@ class Database:
         ("knowledge_documents", "source_type", "VARCHAR(24)", True),
         ("knowledge_documents", "source_id", "VARCHAR(36)", False),
         ("knowledge_documents", "original_file_key", "VARCHAR(80)", False),
+        ("knowledge_documents", "tags_json", "TEXT", False),
         ("knowledge_chunks", "page_numbers_json", "TEXT", False),
     )
 

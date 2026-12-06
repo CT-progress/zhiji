@@ -1272,6 +1272,21 @@ a:hover { color: var(--accent-hover); }
 .kb-drop-target small { color: var(--faint); font-size: var(--fs-2xs); }
 .kb-import-status { position: fixed; right: var(--sp-5); bottom: calc(var(--dock-h) + var(--sp-4)); z-index: 55; display: flex; align-items: center; gap: var(--sp-2); max-width: min(360px, 80vw); padding: var(--sp-2) var(--sp-3); border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); color: var(--muted); font-size: var(--fs-2xs); box-shadow: var(--elev-2); }
 .kb-import-status span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kb-import-queue { max-height: 34vh; overflow-y: auto; border-top: 1px solid var(--border-soft); }
+.kb-import-item { display: grid; gap: var(--sp-2); padding: var(--sp-3); border-bottom: 1px solid var(--border-soft); color: var(--muted); font-size: var(--fs-2xs); }
+.kb-import-item header, .kb-import-item footer { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+.kb-import-item header strong { min-width: 0; overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
+.kb-import-item input { width: 100%; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--r-xs); background: var(--input); color: var(--text); font-size: var(--fs-2xs); }
+.kb-import-preview { max-height: 180px; overflow: auto; padding: var(--sp-2); border: 1px solid var(--border-soft); background: var(--surface); color: var(--text); line-height: 1.55; }
+.kb-import-preview > :first-child { margin-top: 0; }
+.kb-import-preview > :last-child { margin-bottom: 0; }
+.kb-import-error { margin: 0; color: var(--danger); line-height: 1.5; }
+.kb-import-item footer button, .kb-import-item > button { min-height: 28px; padding: 0 9px; border: 1px solid var(--border); border-radius: var(--r-xs); background: var(--surface-2); color: var(--text); font-size: var(--fs-2xs); }
+.kb-import-item footer button:first-child { border-color: var(--accent); background: var(--accent); color: #fff; }
+.kb-import-item [class*="status-"] { flex: none; color: var(--muted); }
+.kb-import-item .status-pending { color: var(--warn); }
+.kb-import-item .status-indexed { color: var(--accent); }
+.kb-import-item .status-failed { color: var(--danger); }
 
 @media (max-width: 1180px) and (min-width: 921px) {
   .kb-ws-body { grid-template-columns: var(--split-l, 224px) 10px minmax(0, 1fr) 10px var(--split-r, 288px); }

@@ -20,6 +20,7 @@ const {
 } = useSplit('knowledge', { left: 248, right: 320, minLeft: 190, maxLeft: 360, minRight: 260, maxRight: 480 })
 const libraries = ref([])
 const documents = ref([])
+const imports = ref([])
 const stats = ref({ libraries: 0, documents: 0, chunks: 0, characters: 0 })
 const selectedLibraryId = ref(null)
 const selectedDocId = ref(null)
@@ -28,6 +29,8 @@ const loading = ref(true)
 const documentsLoading = ref(false)
 const readLoading = ref(false)
 const importing = ref(false)
+const reviewingImportId = ref(null)
+const reviewDrafts = ref({})
 const importLabel = ref('')
 const dragActive = ref(false)
 const fileInput = ref(null)
@@ -165,6 +168,7 @@ async function loadAll({ keepSelection = true } = {}) {
       selectedLibraryId.value = libraries.value[0]?.id || null
     }
     await loadDocuments({ preserveDocument: keepSelection })
+    await loadImports()
   } catch (error) {
     showError(error)
   } finally {
@@ -200,6 +204,19 @@ async function loadDocuments({ preserveDocument = true, selectFirst = true } = {
   }
 }
 
+async function loadImports() {
+  if (!selectedLibraryId.value) {
+    imports.value = []
+    return
+  }
+  const data = await api(`/api/knowledge/libraries/${encodeURIComponent(selectedLibraryId.value)}/imports`)
+  imports.value = data.imports || []
+  reviewDrafts.value = Object.fromEntries(imports.value.map((item) => [item.id, {
+    title: item.title,
+    tags: (item.tags || []).join(', '),
+  }]))
+}
+
 async function loadStats() {
   try {
     const data = await api('/api/knowledge/stats')
@@ -217,6 +234,7 @@ async function selectLibrary(library) {
   searchSubmitted.value = false
   clearDeleteArms()
   await loadDocuments({ preserveDocument: false })
+  await loadImports()
 }
 
 async function createLibrary() {
@@ -478,6 +496,49 @@ async function importFiles(fileList) {
   if (!selectedLibraryId.value) {
     libraryFormOpen.value = true
     setMobilePane('library')
+    return
+  }
+  const files = Array.from(fileList || [])
+  const supported = files.filter((file) => allowedExtensions.has(extensionOf(file.name)))
+  const skipped = files.length - supported.length
+  if (!supported.length) return ui.showToast('没有可导入的支持格式文件')
+  importing.value = true
+  const failures = []
+  try {
+    for (let index = 0; index < supported.length; index += 1) {
+      const file = supported[index]
+      importLabel.value = `上传中 ${index + 1}/${supported.length} · ${file.name}`
+      await nextTick()
+      try {
+        importLabel.value = `解析中 ${index + 1}/${supported.length} · ${file.name}`
+        const response = await fetch(`/api/knowledge/libraries/${encodeURIComponent(selectedLibraryId.value)}/imports?filename=${encodeURIComponent(file.name)}`, { method: 'POST', body: file })
+        if (!response.ok) {
+          const payload = await response.json().catch(() => ({}))
+          throw new Error(payload.detail || '上传失败')
+        }
+        const data = await response.json()
+        const item = data.import
+        imports.value = [item, ...imports.value.filter((entry) => entry.id !== item.id)]
+        reviewDrafts.value[item.id] = { title: item.title, tags: '' }
+        if (item.status === 'pending') reviewingImportId.value = item.id
+      } catch (error) {
+        failures.push(`${file.name}: ${error?.message || '上传失败'}`)
+      }
+    }
+    await loadImports()
+    if (failures.length) ui.showToast(failures[0])
+    else ui.showToast(`已解析 ${supported.length} 份资料，请预览并确认入库${skipped ? `；跳过 ${skipped} 个不支持文件` : ''}`)
+  } finally {
+    importing.value = false
+    importLabel.value = ''
+  }
+}
+
+async function importFilesLegacy(fileList) {
+  if (importing.value) return
+  if (!selectedLibraryId.value) {
+    libraryFormOpen.value = true
+    setMobilePane('library')
     ui.showToast('先建立一个资料库，再导入资料')
     return
   }
@@ -552,6 +613,43 @@ async function importFiles(fileList) {
   } finally {
     importing.value = false
     importLabel.value = ''
+  }
+}
+
+async function saveImportReview(item) {
+  const draft = reviewDrafts.value[item.id] || {}
+  const data = await api(`/api/knowledge/imports/${encodeURIComponent(item.id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({
+      title: draft.title,
+      tags: String(draft.tags || '').split(',').map((tag) => tag.trim()).filter(Boolean),
+    }),
+  })
+  Object.assign(item, data.import)
+}
+
+async function confirmImport(item) {
+  reviewingImportId.value = item.id
+  try {
+    await saveImportReview(item)
+    const data = await api(`/api/knowledge/imports/${encodeURIComponent(item.id)}/confirm`, { method: 'POST' })
+    item.status = 'indexed'
+    item.document_id = data.document.id
+    await loadDocuments({ preserveDocument: true })
+    await loadStats()
+  } catch (error) {
+    ui.showToast(error?.message || '确认入库失败')
+  } finally {
+    reviewingImportId.value = null
+  }
+}
+
+async function cancelImport(item) {
+  try {
+    await api(`/api/knowledge/imports/${encodeURIComponent(item.id)}`, { method: 'DELETE' })
+    imports.value = imports.value.filter((entry) => entry.id !== item.id)
+  } catch (error) {
+    ui.showToast(error?.message || '取消导入失败')
   }
 }
 
@@ -880,6 +978,26 @@ onBeforeUnmount(() => {
             <FileUp v-else :size="15" />
           </button>
         </div>
+
+        <section v-if="imports.length" class="kb-import-queue" aria-label="资料导入状态">
+          <article v-for="item in imports" :key="item.id" class="kb-import-item">
+            <header>
+              <strong>{{ item.filename }}</strong>
+              <span :class="'status-' + item.status">{{ ({ parsing: '解析中', pending: '待确认', indexed: '已入库', failed: '失败' })[item.status] || item.status }}</span>
+            </header>
+            <p v-if="item.error" class="kb-import-error">{{ item.error }}</p>
+            <template v-if="item.status === 'pending'">
+              <input v-model="reviewDrafts[item.id].title" aria-label="资料标题" placeholder="资料标题" maxlength="240" />
+              <input v-model="reviewDrafts[item.id].tags" aria-label="标签" placeholder="标签，用逗号分隔" />
+              <div class="kb-import-preview" v-html="renderMarkdown(item.text.slice(0, 5000))"></div>
+              <footer>
+                <button type="button" :disabled="reviewingImportId === item.id" @click="confirmImport(item)">确认入库</button>
+                <button type="button" @click="cancelImport(item)">取消</button>
+              </footer>
+            </template>
+            <button v-else-if="item.status !== 'indexed'" type="button" @click="cancelImport(item)">移除</button>
+          </article>
+        </section>
 
         <div class="kb-document-scroll">
           <div v-if="documentsLoading" class="kb-inline-loading compact"><LoaderCircle class="spin" :size="14" /> 读取资料</div>

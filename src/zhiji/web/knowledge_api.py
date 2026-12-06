@@ -16,6 +16,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 
 from zhiji.config import ConfigManager
 from zhiji.knowledge import (
@@ -32,6 +33,7 @@ from zhiji.storage.knowledge_repository import (
     document_to_dict,
     library_to_dict,
 )
+from zhiji.storage.tables import KnowledgeImportRow
 from zhiji.storage.note_repository import NoteRepository
 
 _QUEUE_EMPTY = object()
@@ -58,6 +60,11 @@ class DocumentImport(BaseModel):
 
 class DocumentRename(BaseModel):
     title: str = Field(min_length=1, max_length=240)
+
+
+class ImportReview(BaseModel):
+    title: str = Field(min_length=1, max_length=240)
+    tags: list[str] = Field(default_factory=list, max_length=30)
 
 class NoteImport(BaseModel):
     note_id: str = Field(min_length=1, max_length=36)
@@ -156,6 +163,16 @@ def create_knowledge_router(
             return None
         return original_files_dir / key
 
+    def import_payload(row: KnowledgeImportRow) -> dict:
+        return {
+            "id": row.id, "library_id": row.library_id, "filename": row.filename,
+            "title": row.title, "mime_type": row.mime_type, "size": row.size,
+            "status": row.status, "error_code": row.error_code, "error": row.error,
+            "text": row.content_text, "tags": json.loads(row.tags_json or "[]"),
+            "document_id": row.document_id,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+
     @router.get("/api/knowledge/stats")
     def knowledge_stats(request: Request) -> dict:
         scope = scope_user(request)
@@ -230,12 +247,23 @@ def create_knowledge_router(
             repo = KnowledgeRepository(session)
             originals = repo.documents_with_originals(library_id, user_id=scope)
             keys = [row.original_file_key for row in originals]
+            imports = session.scalars(
+                select(KnowledgeImportRow).where(
+                    KnowledgeImportRow.library_id == library_id,
+                    KnowledgeImportRow.user_id == scope,
+                )
+            ).all()
+            import_keys = [row.original_file_key for row in imports]
             if not repo.delete_library(library_id, user_id=scope):
                 raise HTTPException(status_code=404, detail="资料库不存在")
         for key in keys:
             path = original_file_path(key)
             if path:
                 path.unlink(missing_ok=True)
+        if original_files_dir is not None:
+            for key in import_keys:
+                if key and re.fullmatch(r"[0-9a-f]{32}\.pdf", key):
+                    (original_files_dir / f"pending-{key}").unlink(missing_ok=True)
         return {"ok": True}
 
     # ---- Documents ----
@@ -252,6 +280,151 @@ def create_knowledge_router(
                     _document_payload(row, stats.get(row.id)) for row in rows
                 ]
             }
+
+    @router.get("/api/knowledge/libraries/{library_id}/imports")
+    def list_imports(library_id: str, request: Request) -> dict:
+        scope = scope_user(request)
+        with database.session_scope() as session:
+            repo = KnowledgeRepository(session)
+            if repo.get_library(library_id, user_id=scope) is None:
+                raise HTTPException(status_code=404, detail="资料库不存在")
+            stmt = select(KnowledgeImportRow).where(KnowledgeImportRow.library_id == library_id)
+            if scope is None:
+                stmt = stmt.where(KnowledgeImportRow.user_id.is_(None))
+            else:
+                stmt = stmt.where(KnowledgeImportRow.user_id == scope)
+            rows = session.scalars(stmt.order_by(KnowledgeImportRow.created_at.desc())).all()
+            return {"imports": [import_payload(row) for row in rows]}
+
+    @router.post("/api/knowledge/libraries/{library_id}/imports")
+    async def create_import(library_id: str, request: Request, filename: str = Query(...)) -> dict:
+        scope = scope_user(request)
+        safe_name = PurePath(filename).name
+        if not safe_name:
+            raise HTTPException(status_code=400, detail="文件名不能为空")
+        data = await request.body()
+        import_id = str(uuid4())
+        extension = PurePath(safe_name).suffix.lower()
+        key = f"{import_id.replace('-', '')}.pdf" if extension == ".pdf" else None
+        try:
+            if extension in {".txt", ".md", ".markdown", ".csv", ".json", ".html", ".htm"}:
+                try:
+                    raw_text = data.decode("utf-8-sig")
+                except UnicodeDecodeError as exc:
+                    raise KnowledgeImportError("文本编码不是 UTF-8，请另存为 UTF-8 后重试") from exc
+                text, parsed_extension = extract_document_text(safe_name, raw_text)
+                mime_type = mimetypes.guess_type(safe_name)[0] or TEXT_MIME_TYPES.get(parsed_extension, "text/plain")
+            else:
+                text, parsed_extension = extract_binary_document(safe_name, data)
+                mime_type = mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
+            chunks = page_aware_chunks(text, split_text(text))
+            if not chunks:
+                raise KnowledgeImportError("未能从文件中提取可检索文本；如果是扫描版 PDF，当前版本暂不支持 OCR")
+            non_space_chars = len(re.sub(r"\s", "", text))
+            status = "failed" if non_space_chars < 20 else "pending"
+            error_code = "low_text" if status == "failed" else ""
+            error = "仅提取到少量文本，可能是扫描版文件或文件内容为空；请检查预览或更换文件" if status == "failed" else ""
+            if key and original_files_dir is not None:
+                original_files_dir.mkdir(parents=True, exist_ok=True)
+                (original_files_dir / f"pending-{key}").write_bytes(data)
+            with database.session_scope() as session:
+                if KnowledgeRepository(session).get_library(library_id, user_id=scope) is None:
+                    raise HTTPException(status_code=404, detail="资料库不存在")
+                row = KnowledgeImportRow(
+                    id=import_id, library_id=library_id, user_id=scope,
+                    filename=safe_name, title=PurePath(safe_name).stem[:240],
+                    mime_type=mime_type, size=len(data), content_text=text,
+                    content_markdown=text, status=status, error_code=error_code,
+                    error=error, original_file_key=key,
+                )
+                session.add(row)
+                session.flush()
+                return {"import": import_payload(row)}
+        except Exception as exc:  # noqa: BLE001 - parser libraries expose format-specific exception types
+            with database.session_scope() as session:
+                if KnowledgeRepository(session).get_library(library_id, user_id=scope) is None:
+                    raise HTTPException(status_code=404, detail="资料库不存在")
+                row = KnowledgeImportRow(
+                    id=import_id, library_id=library_id, user_id=scope,
+                    filename=safe_name, title=PurePath(safe_name).stem[:240],
+                    mime_type=mimetypes.guess_type(safe_name)[0] or "application/octet-stream",
+                    size=len(data), status="failed", error_code="parse_failed", error=str(exc),
+                )
+                session.add(row)
+                session.flush()
+                return {"import": import_payload(row)}
+        except Exception:
+            if key and original_files_dir is not None:
+                (original_files_dir / f"pending-{key}").unlink(missing_ok=True)
+            raise
+
+    @router.patch("/api/knowledge/imports/{import_id}")
+    def review_import(import_id: str, payload: ImportReview, request: Request) -> dict:
+        scope = scope_user(request)
+        with database.session_scope() as session:
+            row = session.get(KnowledgeImportRow, import_id)
+            if row is None or row.user_id != scope:
+                raise HTTPException(status_code=404, detail="导入记录不存在")
+            if row.status != "pending":
+                raise HTTPException(status_code=409, detail="当前导入记录不可编辑")
+            row.title = _clean_text(payload.title)[:240]
+            row.tags_json = json.dumps(list(dict.fromkeys(_clean_text(tag)[:60] for tag in payload.tags if _clean_text(tag))), ensure_ascii=False)
+            return {"import": import_payload(row)}
+
+    @router.post("/api/knowledge/imports/{import_id}/confirm")
+    def confirm_import(import_id: str, request: Request) -> dict:
+        scope = scope_user(request)
+        with database.session_scope() as session:
+            row = session.get(KnowledgeImportRow, import_id)
+            if row is None or row.user_id != scope:
+                raise HTTPException(status_code=404, detail="导入记录不存在")
+            if row.status == "indexed" and row.document_id:
+                document = KnowledgeRepository(session).get_document(row.document_id, user_id=scope)
+                if document is None:
+                    raise HTTPException(status_code=409, detail="Indexed document has been deleted")
+                return {"document": _document_payload(document), "import": import_payload(row)}
+            if row.status != "pending":
+                raise HTTPException(status_code=409, detail=row.error or "该资料不能确认入库")
+            char_count = len(row.content_text)
+            chunks = page_aware_chunks(row.content_text, split_text(row.content_text))
+            if not chunks:
+                raise HTTPException(status_code=400, detail="解析文本为空，无法建立索引")
+            file_key = None
+            if row.original_file_key and original_files_dir is not None:
+                pending_path = original_files_dir / f"pending-{row.original_file_key}"
+                final_path = original_files_dir / row.original_file_key
+                if pending_path.exists():
+                    pending_path.replace(final_path)
+                if final_path.exists():
+                    file_key = row.original_file_key
+            document = KnowledgeRepository(session).create_document(
+                library_id=row.library_id, title=row.title, filename=row.filename,
+                mime_type=row.mime_type, content_text=row.content_text,
+                content_markdown=row.content_markdown, chunks=chunks,
+                user_id=scope, original_file_key=file_key,
+                tags=json.loads(row.tags_json or "[]"),
+            )
+            row.status = "indexed"
+            row.document_id = document.id
+            row.content_text = ""
+            row.content_markdown = ""
+            return {"document": _document_payload(document, {"chunk_count": len(chunks), "char_count": char_count}), "import": import_payload(row)}
+
+    @router.delete("/api/knowledge/imports/{import_id}")
+    def cancel_import(import_id: str, request: Request) -> dict:
+        scope = scope_user(request)
+        key = None
+        with database.session_scope() as session:
+            row = session.get(KnowledgeImportRow, import_id)
+            if row is None or row.user_id != scope:
+                raise HTTPException(status_code=404, detail="导入记录不存在")
+            if row.status == "indexed":
+                raise HTTPException(status_code=409, detail="已入库资料不能取消导入")
+            key = row.original_file_key
+            session.delete(row)
+        if key and original_files_dir is not None:
+            (original_files_dir / f"pending-{key}").unlink(missing_ok=True)
+        return {"ok": True}
 
     @router.post("/api/knowledge/libraries/{library_id}/documents")
     def import_document(
