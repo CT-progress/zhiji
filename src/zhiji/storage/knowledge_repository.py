@@ -59,6 +59,7 @@ def document_to_dict(
         "error": row.error,
         "source_type": row.source_type,
         "source_id": row.source_id,
+        "original_file_available": bool(row.original_file_key),
         "chunk_count": chunk_count,
         "char_count": char_count or len(row.content_text),
         "created_at": _iso(row.created_at),
@@ -153,6 +154,16 @@ class KnowledgeRepository:
             stmt = stmt.where(KnowledgeDocumentRow.library_id == library_id)
         return list(self.session.scalars(stmt))
 
+    def documents_with_originals(
+        self, library_id: str, *, user_id: UserScope = ANY_USER
+    ) -> list[KnowledgeDocumentRow]:
+        stmt = select(KnowledgeDocumentRow).where(
+            KnowledgeDocumentRow.library_id == library_id,
+            KnowledgeDocumentRow.original_file_key.is_not(None),
+        )
+        stmt = _apply_scope(stmt, KnowledgeDocumentRow.user_id, user_id)
+        return list(self.session.scalars(stmt))
+
     def get_document(
         self, document_id: str, *, user_id: UserScope = ANY_USER
     ) -> KnowledgeDocumentRow | None:
@@ -192,6 +203,7 @@ class KnowledgeRepository:
         user_id: str | None = None,
         source_type: str = "manual",
         source_id: str | None = None,
+        original_file_key: str | None = None,
     ) -> KnowledgeDocumentRow:
         row = KnowledgeDocumentRow(
             id=str(uuid4()),
@@ -207,6 +219,7 @@ class KnowledgeRepository:
             error="",
             source_type=source_type,
             source_id=source_id,
+            original_file_key=original_file_key,
         )
         self.session.add(row)
         self.session.flush()
@@ -221,6 +234,7 @@ class KnowledgeRepository:
                     char_count=chunk["char_count"],
                     start_offset=chunk["start_offset"],
                     end_offset=chunk["end_offset"],
+                    page_numbers_json=json.dumps(chunk.get("page_numbers", [])),
                 )
             )
         self.session.flush()
@@ -368,6 +382,7 @@ class KnowledgeRepository:
         *,
         library_id: str | None = None,
         limit: int = 12,
+        group_by_document: bool = False,
         user_id: UserScope = ANY_USER,
     ) -> list[dict]:
         stmt = (
@@ -407,6 +422,7 @@ class KnowledgeRepository:
                         "text": chunk.text,
                         "start_offset": chunk.start_offset,
                         "end_offset": chunk.end_offset,
+                        "page_numbers": json.loads(chunk.page_numbers_json or "[]"),
                     },
                     "document": {
                         "id": document.id,
@@ -422,4 +438,9 @@ class KnowledgeRepository:
                 }
             )
         results.sort(key=lambda item: (item["score"], -item["chunk"]["ordinal"]), reverse=True)
+        if group_by_document:
+            grouped: dict[str, dict] = {}
+            for item in results:
+                grouped.setdefault(item["document"]["id"], item)
+            results = list(grouped.values())
         return results[: max(1, min(limit, 50))]

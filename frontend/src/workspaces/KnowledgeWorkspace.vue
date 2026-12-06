@@ -51,6 +51,7 @@ const searching = ref(false)
 const searchSubmitted = ref(false)
 const searchError = ref('')
 const highlightRange = ref(null)
+const readerPage = ref(null)
 
 const askDraft = ref('')
 const askMessages = ref([])
@@ -70,6 +71,11 @@ const activeDocument = computed(() => selectedDocument.value)
 const activeDocumentIsMarkdown = computed(() =>
   ['md', 'markdown'].includes(extensionOf(activeDocument.value?.filename)),
 )
+const activeDocumentIsPdf = computed(() => extensionOf(activeDocument.value?.filename) === 'pdf')
+const activePdfUrl = computed(() => {
+  if (!activeDocument.value?.original_file_available || !readerPage.value) return ''
+  return `/api/knowledge/documents/${encodeURIComponent(activeDocument.value.id)}/file#page=${readerPage.value}`
+})
 const activeDocumentIndex = computed(
   () => documents.value.findIndex((item) => item.id === selectedDocId.value),
 )
@@ -270,16 +276,20 @@ async function deleteLibrary() {
   }
 }
 
-async function loadDocument(item, { switchPane = true, range = null } = {}) {
+async function loadDocument(item, { switchPane = true, range = null, page = null } = {}) {
   if (!item?.id) return
   readLoading.value = true
   readError.value = ''
   selectedDocId.value = item.id
   highlightRange.value = range
+  readerPage.value = page
   if (switchPane) mobilePane.value = 'reader'
   try {
     const data = await api(`/api/knowledge/documents/${item.id}`)
     selectedDocument.value = data.document
+    if (extensionOf(data.document.filename) === 'pdf' && data.document.original_file_available && !readerPage.value) {
+      readerPage.value = 1
+    }
     await nextTick()
     if (range) scrollToHighlight()
     else if (readerScroll.value) readerScroll.value.scrollTop = 0
@@ -556,12 +566,17 @@ async function submitSearch() {
   searchError.value = ''
   searchSubmitted.value = true
   try {
-    const params = new URLSearchParams({ q: query, limit: '12' })
+    const params = new URLSearchParams({ q: query, limit: '50' })
     if (!searchAcrossLibraries.value && selectedLibraryId.value) {
       params.set('library_id', selectedLibraryId.value)
     }
     const data = await api(`/api/knowledge/search?${params}`)
-    searchResults.value = data.results || []
+    const bestByDocument = new Map()
+    for (const result of data.results || []) {
+      const current = bestByDocument.get(result.document.id)
+      if (!current || result.score > current.score) bestByDocument.set(result.document.id, result)
+    }
+    searchResults.value = [...bestByDocument.values()].sort((a, b) => b.score - a.score).slice(0, 5)
   } catch (error) {
     searchResults.value = []
     searchError.value = error?.message || '检索失败'
@@ -593,6 +608,7 @@ async function jumpToSource(source, { switchPane = true } = {}) {
         start: Number(source.chunk.start_offset) || 0,
         end: Number(source.chunk.end_offset) || 0,
       },
+      page: Number(source.chunk.page_numbers?.[0]) || null,
     },
   )
 }
@@ -957,7 +973,10 @@ onBeforeUnmount(() => {
           </header>
 
           <div ref="readerScroll" class="kb-reader-scroll" @scroll.passive="onReaderScroll">
-            <article class="kb-paper">
+              <article v-if="activeDocumentIsPdf && activeDocument.original_file_available" class="kb-paper kb-pdf-paper">
+                <iframe :key="activePdfUrl" class="kb-pdf-frame" :src="activePdfUrl" :title="`${activeDocument.title} PDF 阅读器`"></iframe>
+              </article>
+              <article v-else class="kb-paper">
               <div class="kb-paper-rule">
                 <span>{{ fileKind(activeDocument.filename) }}</span>
                 <span>SOURCE / {{ activeDocument.id.slice(0, 8).toUpperCase() }}</span>
@@ -1034,7 +1053,7 @@ onBeforeUnmount(() => {
                 </button>
               </form>
               <div class="kb-search-meta">
-                <span>{{ searchSubmitted ? `${searchResults.length} 个命中片段` : '按 / 聚焦检索' }}</span>
+                <span>{{ searchSubmitted ? `${searchResults.length} 份相关资料` : '按 / 聚焦检索' }}</span>
                 <button v-if="searchQuery.trim()" type="button" @click="askFromSearch">转成问题 <ChevronRight :size="11" /></button>
               </div>
               <div v-if="searchError" class="kb-inline-error">{{ searchError }}</div>
@@ -1048,7 +1067,7 @@ onBeforeUnmount(() => {
                   <span class="kb-result-copy">
                     <span class="kb-result-title">{{ result.document.title }}<small>{{ formatScore(result.score) }}</small></span>
                     <span class="kb-result-snippet">{{ result.snippet }}</span>
-                    <span class="kb-result-meta">{{ result.library.name }} · 片段 {{ result.chunk.ordinal + 1 }}</span>
+                  <span class="kb-result-meta">{{ result.library.name }} · {{ fileKind(result.document.filename) }} · {{ result.chunk.page_numbers?.length ? `第 ${result.chunk.page_numbers.join('、')} 页` : `片段 ${result.chunk.ordinal + 1}` }}</span>
                   </span>
                   <Quote :size="13" class="kb-result-quote" />
                 </button>
@@ -1093,7 +1112,7 @@ onBeforeUnmount(() => {
                       <button v-for="(source, sourceIndex) in message.sources" :key="source.chunk.id" type="button" @click="openCitation(message, sourceIndex)">
                         <span>[{{ sourceIndex + 1 }}]</span>
                         <strong>{{ source.document.title }}</strong>
-                        <small>{{ source.snippet }}</small>
+                        <small>{{ fileKind(source.document.filename) }} · {{ source.chunk.page_numbers?.length ? `第 ${source.chunk.page_numbers.join('、')} 页 · ` : `片段 ${source.chunk.ordinal + 1} · ` }}{{ source.snippet }}</small>
                       </button>
                     </div>
                     <div v-if="message.error" class="kb-inline-error">

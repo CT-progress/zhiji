@@ -6,13 +6,15 @@ import asyncio
 import json
 import mimetypes
 import queue
+import re
 import threading
 from collections.abc import Callable
-from pathlib import PurePath
+from pathlib import Path, PurePath
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from zhiji.config import ConfigManager
@@ -128,10 +130,31 @@ def create_knowledge_router(
     *,
     config: ConfigManager,
     resolve_model: Callable[[ConfigManager, str | None], Any],
+    original_files_dir: Path | None = None,
 ) -> APIRouter:
     """构建工作区③的知识库路由。"""
 
     router = APIRouter()
+
+    def page_aware_chunks(text: str, chunks: list[dict]) -> list[dict]:
+        headings = list(re.finditer(r"(?m)^## 第 (\d+) 页$", text))
+        if not headings:
+            return chunks
+        spans = [
+            (match.start(), headings[index + 1].start() if index + 1 < len(headings) else len(text), int(match.group(1)))
+            for index, match in enumerate(headings)
+        ]
+        for chunk in chunks:
+            chunk["page_numbers"] = [
+                page for start, end, page in spans
+                if chunk["start_offset"] < end and chunk["end_offset"] > start
+            ]
+        return chunks
+
+    def original_file_path(key: str | None) -> Path | None:
+        if not key or original_files_dir is None or not re.fullmatch(r"[0-9a-f]{32}\.pdf", key):
+            return None
+        return original_files_dir / key
 
     @router.get("/api/knowledge/stats")
     def knowledge_stats(request: Request) -> dict:
@@ -204,9 +227,16 @@ def create_knowledge_router(
     def delete_library(library_id: str, request: Request) -> dict:
         scope = scope_user(request)
         with database.session_scope() as session:
-            if not KnowledgeRepository(session).delete_library(library_id, user_id=scope):
+            repo = KnowledgeRepository(session)
+            originals = repo.documents_with_originals(library_id, user_id=scope)
+            keys = [row.original_file_key for row in originals]
+            if not repo.delete_library(library_id, user_id=scope):
                 raise HTTPException(status_code=404, detail="资料库不存在")
-            return {"ok": True}
+        for key in keys:
+            path = original_file_path(key)
+            if path:
+                path.unlink(missing_ok=True)
+        return {"ok": True}
 
     # ---- Documents ----
 
@@ -301,33 +331,44 @@ def create_knowledge_router(
             text, extension = extract_binary_document(safe_name, bytes(data))
         except KnowledgeImportError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        chunks = split_text(text)
+        chunks = page_aware_chunks(text, split_text(text)) if extension == ".pdf" else split_text(text)
         if not chunks:
             raise HTTPException(status_code=400, detail="资料未能切分为可检索片段")
         stem = PurePath(safe_name).stem
         title = _clean_text(stem) or stem
 
         mime_type = BINARY_MIME_TYPES.get(extension) or "application/octet-stream"
-        with database.session_scope() as session:
-            repo = KnowledgeRepository(session)
-            if repo.get_library(library_id, user_id=scope) is None:
-                raise HTTPException(status_code=404, detail="资料库不存在")
-            row = repo.create_document(
-                library_id=library_id,
-                title=title[:240],
-                filename=safe_name,
-                mime_type=mime_type,
-                content_text=text,
-                content_markdown=text,
-                chunks=chunks,
-                user_id=scope,
-            )
-            return {
-                "document": _document_payload(
-                    row,
-                    {"chunk_count": len(chunks), "char_count": len(text)},
+        file_key = None
+        if extension == ".pdf" and original_files_dir is not None:
+            file_key = f"{uuid4().hex}.pdf"
+            original_files_dir.mkdir(parents=True, exist_ok=True)
+            (original_files_dir / file_key).write_bytes(bytes(data))
+        try:
+            with database.session_scope() as session:
+                repo = KnowledgeRepository(session)
+                if repo.get_library(library_id, user_id=scope) is None:
+                    raise HTTPException(status_code=404, detail="资料库不存在")
+                row = repo.create_document(
+                    library_id=library_id,
+                    title=title[:240],
+                    filename=safe_name,
+                    mime_type=mime_type,
+                    content_text=text,
+                    content_markdown=text,
+                    chunks=chunks,
+                    user_id=scope,
+                    original_file_key=file_key,
                 )
-            }
+                return {
+                    "document": _document_payload(
+                        row,
+                        {"chunk_count": len(chunks), "char_count": len(text)},
+                    )
+                }
+        except Exception:
+            if file_key and original_files_dir is not None:
+                (original_files_dir / file_key).unlink(missing_ok=True)
+            raise
 
     @router.post("/api/knowledge/libraries/{library_id}/from-note")
     def import_from_note(library_id: str, payload: NoteImport, request: Request) -> dict:
@@ -405,6 +446,22 @@ def create_knowledge_router(
             stats = repo.document_stats([row.id], user_id=scope).get(row.id)
             return {"document": _document_payload(row, stats, content=True)}
 
+    @router.get("/api/knowledge/documents/{document_id}/file")
+    def get_original_file(document_id: str, request: Request):
+        scope = scope_user(request)
+        with database.session_scope() as session:
+            row = KnowledgeRepository(session).get_document(document_id, user_id=scope)
+            if row is None:
+                raise HTTPException(status_code=404, detail="资料不存在")
+            path = original_file_path(row.original_file_key)
+        if path is None or not path.is_file():
+            raise HTTPException(status_code=404, detail="原始 PDF 不可用，可查看已提取文本")
+        return FileResponse(
+            path,
+            media_type="application/pdf",
+            headers={"Content-Disposition": 'inline; filename="source.pdf"'},
+        )
+
     @router.patch("/api/knowledge/documents/{document_id}")
     def rename_document(
         document_id: str, payload: DocumentRename, request: Request
@@ -425,11 +482,17 @@ def create_knowledge_router(
     def delete_document(document_id: str, request: Request) -> dict:
         scope = scope_user(request)
         with database.session_scope() as session:
-            if not KnowledgeRepository(session).delete_document(
-                document_id, user_id=scope
-            ):
+            repo = KnowledgeRepository(session)
+            row = repo.get_document(document_id, user_id=scope)
+            if row is None:
                 raise HTTPException(status_code=404, detail="资料不存在")
-            return {"ok": True}
+            path = original_file_path(row.original_file_key)
+            key = row.original_file_key
+            if not repo.delete_document(document_id, user_id=scope):
+                raise HTTPException(status_code=404, detail="资料不存在")
+        if key and path:
+            path.unlink(missing_ok=True)
+        return {"ok": True}
 
     # ---- Search / Ask ----
 
@@ -451,7 +514,8 @@ def create_knowledge_router(
             results = repo.search(
                 query,
                 library_id=library_id,
-                limit=limit,
+                limit=min(max(limit, 5), 5),
+                group_by_document=True,
                 user_id=scope,
             )
             return {"query": query, "results": results, "count": len(results)}

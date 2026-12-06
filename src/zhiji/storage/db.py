@@ -130,6 +130,8 @@ class Database:
         # 阶段 D：知识库资料的回流来源，用于笔记/视频产物自动入库的幂等。
         ("knowledge_documents", "source_type", "VARCHAR(24)", True),
         ("knowledge_documents", "source_id", "VARCHAR(36)", False),
+        ("knowledge_documents", "original_file_key", "VARCHAR(80)", False),
+        ("knowledge_chunks", "page_numbers_json", "TEXT", False),
     )
 
     #: 后续版本新增的索引。ORM 定义里的索引由 create_all 建好，这里补齐

@@ -459,6 +459,7 @@ class KnowledgeDocumentRow(Base):
     source_type: Mapped[str] = mapped_column(String(24), default="manual", index=True)
     #: 来源对象 id（笔记 id、视频任务 id 或文档 id）；manual 时为 None。
     source_id: Mapped[str | None] = mapped_column(String(36), default=None)
+    original_file_key: Mapped[str | None] = mapped_column(String(80), default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
@@ -486,6 +487,7 @@ class KnowledgeChunkRow(Base):
     char_count: Mapped[int] = mapped_column(Integer, default=0)
     start_offset: Mapped[int] = mapped_column(Integer, default=0)
     end_offset: Mapped[int] = mapped_column(Integer, default=0)
+    page_numbers_json: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     def __repr__(self) -> str:

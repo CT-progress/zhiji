@@ -1248,6 +1248,7 @@ def create_app(
             _scope_user,
             config=config,
             resolve_model=_resolve_model,
+            original_files_dir=store.data_dir / "knowledge-files",
         )
     )
     app.include_router(

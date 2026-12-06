@@ -98,8 +98,10 @@ def _parse_pdf(data: bytes) -> ParsedDocument:
             content = page.extract_text() or ""
         except Exception:  # noqa: BLE001  # 单页失败不拖垮整份文件
             content = ""
-        pages.append(f"## 第 {index} 页\n\n{content.strip()}".rstrip())
-    return ParsedDocument("\n\n".join(pages), "\n\n".join(pages), ".pdf")
+        page_text = f"## 第 {index} 页\n\n{content.strip()}".rstrip()
+        pages.append(page_text)
+    text = "\n\n".join(pages)
+    return ParsedDocument(text, text, ".pdf")
 
 
 def _docx_paragraphs(data: bytes) -> tuple[list[str], list[list[str]]]:
