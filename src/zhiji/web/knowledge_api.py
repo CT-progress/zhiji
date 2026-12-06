@@ -346,7 +346,7 @@ def create_knowledge_router(
             if note is None:
                 raise HTTPException(status_code=404, detail="笔记不存在")
             title = _clean_text(payload.title or "", fallback=note.title or "笔记")
-            text = " ".join(str(note.content or "").replace("\r\n", "\n").split())
+            text = str(note.content or "").replace("\r\n", "\n").replace("\r", "\n").strip()
             if not text:
                 raise HTTPException(status_code=400, detail="笔记内容为空，无法入库")
             chunks = split_text(text)

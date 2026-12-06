@@ -6,6 +6,7 @@ import {
   PanelRightOpen, Pencil, Plus, Quote, Search, Send, Sparkles, Trash2, Upload, X,
 } from 'lucide-vue-next'
 import { api, streamSSE } from '../lib/api.js'
+import { renderMarkdown } from '../lib/markdown.js'
 import { useSplit } from '../lib/useSplit.js'
 import { useUiStore } from '../stores/ui.js'
 
@@ -66,6 +67,9 @@ const activeLibrary = computed(
   () => libraries.value.find((item) => item.id === selectedLibraryId.value) || null,
 )
 const activeDocument = computed(() => selectedDocument.value)
+const activeDocumentIsMarkdown = computed(() =>
+  ['md', 'markdown'].includes(extensionOf(activeDocument.value?.filename)),
+)
 const activeDocumentIndex = computed(
   () => documents.value.findIndex((item) => item.id === selectedDocId.value),
 )
@@ -430,7 +434,7 @@ function openFilePicker() {
 }
 
 function onFileInput(event) {
-  const files = event.target.files
+  const files = Array.from(event.target.files || [])
   event.target.value = ''
   importFiles(files)
 }
@@ -469,6 +473,7 @@ async function importFiles(fileList) {
   }
   const files = Array.from(fileList || [])
   if (!files.length) return
+  const supported = files.filter((file) => allowedExtensions.has(extensionOf(file.name)))
   const binaryExtensions = new Set(['pdf', 'docx', 'xlsx', 'pptx', 'rtf', 'odt'])
   if (!supported.length) {
     ui.showToast('当前支持 TXT、Markdown、CSV、JSON、HTML、PDF 与 Office 文档')
@@ -974,6 +979,7 @@ onBeforeUnmount(() => {
               <section v-for="block in displayBlocks" :key="block.index" class="kb-text-block" :class="{ located: block.hit }">
                 <span class="kb-text-number">{{ padIndex(block.index + 1) }}</span>
                 <pre v-if="block.hit"><span>{{ block.before }}</span><mark class="kb-block-hit">{{ block.hit }}</mark><span>{{ block.after }}</span></pre>
+                <div v-else-if="activeDocumentIsMarkdown" class="kb-markdown-body md" v-html="renderMarkdown(block.text)"></div>
                 <pre v-else>{{ block.text }}</pre>
               </section>
             </article>
@@ -1118,7 +1124,7 @@ onBeforeUnmount(() => {
       class="kb-file-input"
       type="file"
       multiple
-      accept=".txt,.md,.markdown,.csv,.json,.html,.htm,text/plain,text/markdown,text/csv,application/json,text/html"
+      accept=".txt,.md,.markdown,.csv,.json,.html,.htm,.pdf,.docx,.xlsx,.pptx,.rtf,.odt,text/plain,text/markdown,text/csv,application/json,text/html,application/pdf"
       @change="onFileInput"
     >
 

@@ -1,12 +1,13 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { api } from '../lib/api.js'
+import { renderMarkdown } from '../lib/markdown.js'
 import AppSelect from '../components/AppSelect.vue'
 import { useSplit } from '../lib/useSplit.js'
 import { useUiStore } from '../stores/ui.js'
 import {
   ArrowLeft, Plus, Search, Pin, Trash2, Check, CalendarDays,
-  Link2, Save, ListTodo, StickyNote, X, ChevronRight, Database,
+  Link2, Save, ListTodo, StickyNote, X, ChevronRight, Database, Eye, Pencil,
 } from 'lucide-vue-next'
 
 const ui = useUiStore()
@@ -19,6 +20,7 @@ const {
 const notes = ref([])
 const todos = ref([])
 const selectedId = ref(null)
+const previewMarkdown = ref(false)
 const loading = ref(true)
 const saving = ref(false)
 const dirty = ref(false)
@@ -195,6 +197,7 @@ function applyDraft(note) {
     recurrence: note.recurrence || '',
   })
   tagInput.value = ''
+  previewMarkdown.value = false
   dirty.value = false
   lastSavedAt.value = note.updated_at || null
   editVersion += 1
@@ -772,7 +775,15 @@ onBeforeUnmount(() => {
               {{ draft.recurrence ? recurrenceLabel(draft.recurrence) : '' }}{{ draft.remind_at ? ' · ' + formatDateTime(draft.remind_at) : '' }}
             </span>
           </div>
-          <textarea class="notes-content-input" :value="draft.content" placeholder="写点什么。标题之外，这里可以自由展开。" spellcheck="false" @input="draft.content = $event.target.value; markDirty()"></textarea>
+          <div class="notes-content-toolbar">
+            <span>Markdown</span>
+            <div class="notes-content-mode" role="group" aria-label="笔记正文模式">
+              <button type="button" :class="{ active: !previewMarkdown }" :aria-pressed="!previewMarkdown" title="编辑 Markdown" @click="previewMarkdown = false"><Pencil :size="13" /><span>编辑</span></button>
+              <button type="button" :class="{ active: previewMarkdown }" :aria-pressed="previewMarkdown" title="预览 Markdown" @click="previewMarkdown = true"><Eye :size="13" /><span>预览</span></button>
+            </div>
+          </div>
+          <textarea v-if="!previewMarkdown" class="notes-content-input" :value="draft.content" placeholder="写点什么。支持 Markdown 格式。" spellcheck="false" @input="draft.content = $event.target.value; markDirty()"></textarea>
+          <div v-else class="notes-content-preview md" v-html="renderMarkdown(draft.content)"></div>
           <footer class="notes-editor-foot">
             <span>{{ draft.content.length }} 字符</span>
             <span class="notes-foot-sep"></span>

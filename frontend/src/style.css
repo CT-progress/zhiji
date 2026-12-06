@@ -388,8 +388,9 @@ a:hover { color: var(--accent-hover); }
 .note-card { border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); margin-bottom: var(--sp-5); overflow: hidden; }
 .note-head { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; padding: var(--sp-3) var(--sp-4); border-bottom: 1px solid var(--border); background: var(--panel); }
 .note-title { font-weight: 700; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-base); }
-.note-actions { display: flex; gap: var(--sp-1); flex: none; }
+.note-actions { display: flex; flex-wrap: wrap; gap: var(--sp-1); flex: none; }
 .note-actions .btn { font-size: var(--fs-xs); padding: var(--sp-1) var(--sp-3); display: inline-flex; align-items: center; gap: var(--sp-1); }
+.note-actions-tail { justify-content: flex-end; padding: var(--sp-3) var(--sp-4); border-top: 1px solid var(--border); background: var(--panel); }
 .note-body { padding: var(--sp-1) var(--sp-5) var(--sp-4); }
 .note-path { padding: var(--sp-2) var(--sp-4); border-top: 1px solid var(--border); font-size: var(--fs-xs); color: var(--faint); word-break: break-all; }
 .warnings { padding: var(--sp-1) var(--sp-4); font-size: var(--fs-xs); color: var(--warn); }
@@ -426,7 +427,7 @@ a:hover { color: var(--accent-hover); }
 .md th { background: var(--surface-2); font-weight: 600; }
 
 /* ---- Composer ---- */
-.composer-wrap { flex: none; padding: var(--sp-2) var(--sp-5) var(--sp-5); }
+.composer-wrap { flex: none; padding: var(--sp-2) var(--sp-5) calc(var(--dock-h) + var(--sp-4)); }
 .composer { max-width: var(--content-max); margin: 0 auto; display: flex; align-items: flex-end; gap: var(--sp-3); background: var(--input); border: 1px solid var(--border); border-radius: var(--r-md); padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-4); transition: border-color var(--t-fast); }
 .composer:focus-within { border-color: var(--accent); }
 #composer-input, #input { flex: 1; min-width: 0; border: 0; background: transparent; outline: 0; resize: none; max-height: 180px; padding: var(--sp-2) 0; line-height: 1.5; }
@@ -659,6 +660,11 @@ a:hover { color: var(--accent-hover); }
   font-size: var(--fs-base); line-height: 1.82;
 }
 .notes-content-input::placeholder { color: var(--faint); }
+.notes-content-toolbar { flex: none; min-height: 34px; display: flex; align-items: center; justify-content: space-between; padding: 0 var(--sp-6); border-top: 1px solid var(--border-soft); color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; }
+.notes-content-mode { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--input); }
+.notes-content-mode button { display: inline-flex; align-items: center; gap: var(--sp-1); min-height: 24px; padding: 0 var(--sp-2); border-radius: var(--r-xs); color: var(--muted); font: 500 var(--fs-2xs)/1 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif; }
+.notes-content-mode button.active { background: var(--surface-2); color: var(--text); }
+.notes-content-preview { flex: 1; min-height: 0; overflow-y: auto; padding: var(--sp-3) var(--sp-6) var(--sp-5); color: var(--text); line-height: 1.82; overflow-wrap: anywhere; }
 .notes-editor-foot { flex: none; min-height: 36px; display: flex; align-items: center; gap: var(--sp-2); padding: 0 var(--sp-6); border-top: 1px solid var(--border-soft); color: var(--faint); font-size: var(--fs-2xs); white-space: nowrap; }
 .notes-foot-sep { width: 1px; height: 12px; background: var(--border); }
 .notes-editor-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--sp-3); padding: var(--sp-8); text-align: center; color: var(--muted); }
@@ -1151,6 +1157,9 @@ a:hover { color: var(--accent-hover); }
   min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere;
   color: #c8c8cc; font: 14px/1.85 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
 }
+.kb-markdown-body { min-width: 0; color: #c8c8cc; line-height: 1.85; overflow-wrap: anywhere; }
+.kb-markdown-body > :first-child { margin-top: 0; }
+.kb-markdown-body > :last-child { margin-bottom: 0; }
 .kb-text-block.located { margin-left: -12px; padding-left: 12px; border-left: 2px solid var(--accent); }
 .kb-text-block mark.kb-block-hit { padding: 1px 0; background: rgba(55, 179, 148, 0.24); color: var(--text); border-bottom: 1px solid var(--accent); }
 .kb-reader-foot {
