@@ -2,8 +2,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   ArrowLeft, BookOpenText, ChevronRight, CircleStop, CornerDownLeft, FileText,
-  FileUp, FolderOpen, Hash, LibraryBig, LoaderCircle, PanelRightClose,
-  PanelRightOpen, Pencil, Plus, Quote, Search, Send, Sparkles, Trash2, Upload, X,
+  FileUp, FolderOpen, Hash, LibraryBig, LoaderCircle, MessageSquarePlus,
+  PanelRightClose, PanelRightOpen, Pencil, Plus, Quote, Search, Send, Sparkles,
+  Trash2, Upload, UserRound, X,
 } from 'lucide-vue-next'
 import { api, streamSSE } from '../lib/api.js'
 import { renderMarkdown } from '../lib/markdown.js'
@@ -21,6 +22,7 @@ const {
 const libraries = ref([])
 const documents = ref([])
 const imports = ref([])
+const liveImports = ref([])
 const stats = ref({ libraries: 0, documents: 0, chunks: 0, characters: 0 })
 const selectedLibraryId = ref(null)
 const selectedDocId = ref(null)
@@ -30,6 +32,8 @@ const documentsLoading = ref(false)
 const readLoading = ref(false)
 const importing = ref(false)
 const reviewingImportId = ref(null)
+const activeReviewImportId = ref(null)
+const reviewTitleInput = ref(null)
 const reviewDrafts = ref({})
 const importLabel = ref('')
 const dragActive = ref(false)
@@ -60,6 +64,12 @@ const askDraft = ref('')
 const askMessages = ref([])
 const askBusy = ref(false)
 const askError = ref('')
+const askSessions = ref([])
+const activeAskSessionId = ref(null)
+const askHistoryOpen = ref(false)
+const railMode = ref('search')
+const askAcrossLibraries = ref(false)
+const askHistoryScroll = ref(null)
 
 let libraryDeleteTimer = null
 let documentDeleteTimer = null
@@ -70,6 +80,7 @@ const libraryColors = ['accent', 'info', 'warn', 'danger']
 const activeLibrary = computed(
   () => libraries.value.find((item) => item.id === selectedLibraryId.value) || null,
 )
+const activeReviewImport = computed(() => visibleImports.value.find((item) => item.id === activeReviewImportId.value) || null)
 const activeDocument = computed(() => selectedDocument.value)
 const activeDocumentIsMarkdown = computed(() =>
   ['md', 'markdown'].includes(extensionOf(activeDocument.value?.filename)),
@@ -112,6 +123,10 @@ const highlightedChunk = computed(() => {
 const totalAskSources = computed(() =>
   askMessages.value.reduce((count, message) => count + (message.sources?.length || 0), 0),
 )
+const visibleImports = computed(() => [
+  ...liveImports.value.filter((item) => item.libraryId === selectedLibraryId.value),
+  ...imports.value.filter((item) => item.status !== 'indexed'),
+])
 
 function formatNumber(value) {
   return new Intl.NumberFormat('zh-CN').format(Number(value || 0))
@@ -419,18 +434,91 @@ function setMobilePane(pane) {
   if (pane === 'ask') railCollapsed.value = false
 }
 
+const ASK_HISTORY_KEY = 'zhiji.knowledge.ask.sessions.v1'
+
+function persistAskSessions() {
+  try {
+    localStorage.setItem(ASK_HISTORY_KEY, JSON.stringify(askSessions.value))
+  } catch (error) {
+    ui.showToast('问答记录暂时无法保存')
+  }
+}
+
+function saveActiveAskSession() {
+  if (!activeAskSessionId.value) return
+  const session = askSessions.value.find((item) => item.id === activeAskSessionId.value)
+  if (!session) return
+  session.messages = askMessages.value
+  session.updatedAt = Date.now()
+  persistAskSessions()
+}
+
+function startAskSession() {
+  if (askBusy.value) return
+  const session = {
+    id: crypto.randomUUID(),
+    title: '新对话',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    libraryId: selectedLibraryId.value,
+    acrossLibraries: askAcrossLibraries.value,
+    messages: [],
+  }
+  askSessions.value.unshift(session)
+  activeAskSessionId.value = session.id
+  askMessages.value = session.messages
+  askDraft.value = ''
+  persistAskSessions()
+  askHistoryOpen.value = false
+  railMode.value = 'ask'
+  setMobilePane('ask')
+  focusAsk()
+}
+
+function openAskSession(session) {
+  if (askBusy.value) return
+  activeAskSessionId.value = session.id
+  askMessages.value = session.messages || []
+  askAcrossLibraries.value = Boolean(session.acrossLibraries)
+  if (session.libraryId && libraries.value.some((item) => item.id === session.libraryId)) {
+    selectedLibraryId.value = session.libraryId
+    loadDocuments({ preserveDocument: false, selectFirst: false })
+  }
+  askHistoryOpen.value = false
+  railMode.value = 'ask'
+  setMobilePane('ask')
+  scrollMessages()
+}
+
+function deleteAskSession(id) {
+  askSessions.value = askSessions.value.filter((item) => item.id !== id)
+  if (activeAskSessionId.value === id) {
+    activeAskSessionId.value = null
+    askMessages.value = []
+  }
+  persistAskSessions()
+}
+
+function setRailMode(mode) {
+  railMode.value = mode
+  railCollapsed.value = false
+  setMobilePane('ask')
+}
+
 function toggleRail() {
   railCollapsed.value = !railCollapsed.value
 }
 
 function focusSearch() {
   railCollapsed.value = false
+  setRailMode('search')
   setMobilePane('ask')
   nextTick(() => searchInput.value?.focus())
 }
 
 function focusAsk() {
   railCollapsed.value = false
+  setRailMode('ask')
   setMobilePane('ask')
   nextTick(() => askInput.value?.focus())
 }
@@ -507,21 +595,50 @@ async function importFiles(fileList) {
   try {
     for (let index = 0; index < supported.length; index += 1) {
       const file = supported[index]
+      const localId = `local-${Date.now()}-${index}`
+      const progressItem = {
+        id: localId,
+        filename: file.name,
+        status: 'uploading',
+        progress: 0,
+        libraryId: selectedLibraryId.value,
+        local: true,
+      }
+      liveImports.value = [progressItem, ...liveImports.value]
       importLabel.value = `上传中 ${index + 1}/${supported.length} · ${file.name}`
       await nextTick()
       try {
-        importLabel.value = `解析中 ${index + 1}/${supported.length} · ${file.name}`
-        const response = await fetch(`/api/knowledge/libraries/${encodeURIComponent(selectedLibraryId.value)}/imports?filename=${encodeURIComponent(file.name)}`, { method: 'POST', body: file })
-        if (!response.ok) {
-          const payload = await response.json().catch(() => ({}))
-          throw new Error(payload.detail || '上传失败')
-        }
-        const data = await response.json()
+        const data = await new Promise((resolve, reject) => {
+          const request = new XMLHttpRequest()
+          request.open('POST', `/api/knowledge/libraries/${encodeURIComponent(progressItem.libraryId)}/imports?filename=${encodeURIComponent(file.name)}`)
+          request.upload.addEventListener('progress', (event) => {
+            if (event.lengthComputable) progressItem.progress = Math.round(event.loaded / event.total * 100)
+          })
+          request.upload.addEventListener('load', () => {
+            progressItem.status = 'parsing'
+            importLabel.value = `解析中 ${index + 1}/${supported.length} · ${file.name}`
+          })
+          request.addEventListener('load', () => {
+            let payload = {}
+            try { payload = JSON.parse(request.responseText || '{}') } catch { /* handled below */ }
+            if (request.status < 200 || request.status >= 300) {
+              const detail = payload.detail
+              reject(new Error(typeof detail === 'string' ? detail : detail?.message || '上传或解析失败'))
+            } else {
+              resolve(payload)
+            }
+          })
+          request.addEventListener('error', () => reject(new Error('网络错误，文件未能上传')))
+          request.addEventListener('abort', () => reject(new Error('上传已中断')))
+          request.send(file)
+        })
         const item = data.import
+        liveImports.value = liveImports.value.filter((entry) => entry.id !== localId)
         imports.value = [item, ...imports.value.filter((entry) => entry.id !== item.id)]
         reviewDrafts.value[item.id] = { title: item.title, tags: '' }
-        if (item.status === 'pending') reviewingImportId.value = item.id
       } catch (error) {
+        progressItem.status = 'failed'
+        progressItem.error = error?.message || '上传或解析失败'
         failures.push(`${file.name}: ${error?.message || '上传失败'}`)
       }
     }
@@ -637,14 +754,35 @@ async function confirmImport(item) {
     item.document_id = data.document.id
     await loadDocuments({ preserveDocument: true })
     await loadStats()
+    activeReviewImportId.value = null
+    ui.showToast('资料已成功入库')
   } catch (error) {
+    item.status = 'failed'
+    item.error = error?.message || '确认入库失败'
     ui.showToast(error?.message || '确认入库失败')
   } finally {
     reviewingImportId.value = null
   }
 }
 
+function openImportReview(item) {
+  if (!reviewDrafts.value[item.id]) {
+    reviewDrafts.value[item.id] = { title: item.title || item.filename, tags: (item.tags || []).join(', ') }
+  }
+  activeReviewImportId.value = item.id
+  nextTick(() => reviewTitleInput.value?.focus())
+}
+
+function closeImportReview() {
+  if (reviewingImportId.value === activeReviewImportId.value) return
+  activeReviewImportId.value = null
+}
+
 async function cancelImport(item) {
+  if (item.local) {
+    liveImports.value = liveImports.value.filter((entry) => entry.id !== item.id)
+    return
+  }
   try {
     await api(`/api/knowledge/imports/${encodeURIComponent(item.id)}`, { method: 'DELETE' })
     imports.value = imports.value.filter((entry) => entry.id !== item.id)
@@ -688,6 +826,15 @@ async function toggleSearchScope() {
   if (searchSubmitted.value) await submitSearch()
 }
 
+function toggleAskScope() {
+  askAcrossLibraries.value = !askAcrossLibraries.value
+  const session = askSessions.value.find((item) => item.id === activeAskSessionId.value)
+  if (session) {
+    session.acrossLibraries = askAcrossLibraries.value
+    persistAskSessions()
+  }
+}
+
 async function jumpToSource(source, { switchPane = true } = {}) {
   if (!source?.document?.id || !source?.chunk) return
   const targetLibraryId = source.library?.id || selectedLibraryId.value
@@ -714,12 +861,49 @@ async function jumpToSource(source, { switchPane = true } = {}) {
 function askFromSearch() {
   if (!searchQuery.value.trim()) return
   askDraft.value = `请基于资料解释：${searchQuery.value.trim()}`
+  setRailMode('ask')
   focusAsk()
 }
 
 function useSuggestion(text) {
   askDraft.value = text
   focusAsk()
+}
+
+function userRequestedMarkdown(index) {
+  for (let i = index - 1; i >= 0; i -= 1) {
+    const message = askMessages.value[i]
+    if (message.role !== 'user') continue
+    const question = String(message.content || '')
+    if (/\bmarkdown\b|\bmd\b/i.test(question) && /(?:format|markdown|md)/i.test(question)) {
+      return !/(?:without|don't use|do not use|no markdown)/i.test(question)
+    }
+    if (/(?:格式|语法)/.test(question) && /(?:markdown|md)/i.test(question)) {
+      return !/(?:不要|无需|不用|不需要|别用|禁止)/.test(question)
+    }
+    return false
+  }
+  return false
+}
+
+function plainTextAnswer(content, index) {
+  const value = String(content || '')
+  if (userRequestedMarkdown(index)) return value
+  return value
+    .replace(/^\s*```[^\n]*\n?/gm, '')
+    .replace(/^\s*#{1,6}\s+/gm, '')
+    .replace(/^\s*>+\s?/gm, '')
+    .replace(/^\s*(?:[-+*]|\d+[.)])\s+/gm, '')
+    .replace(/^\s*(?:\|?\s*:?-{3,}:?\s*\|?\s*)+$/gm, '')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1 ($2)')
+    .replace(/\*\*(.*?)\*\*|__(.*?)__/gs, '$1$2')
+    .replace(/\*(.*?)\*|_(.*?)_/gs, '$1$2')
+    .replace(/~~(.*?)~~/gs, '$1')
+    .replace(/`{1,3}/g, '')
+    .replace(/^\s*\|\s*/gm, '')
+    .replace(/\s*\|\s*/g, '；')
+    .replace(/^\s*[-*_]{3,}\s*$/gm, '')
 }
 
 function citationParts(content) {
@@ -752,6 +936,21 @@ async function submitAsk() {
     ui.showToast('知识库还没有可检索的资料')
     return
   }
+  if (!activeAskSessionId.value) {
+    const session = {
+      id: crypto.randomUUID(), title: question.slice(0, 48), createdAt: Date.now(),
+      updatedAt: Date.now(), libraryId: selectedLibraryId.value,
+      acrossLibraries: askAcrossLibraries.value, messages: [],
+    }
+    askSessions.value.unshift(session)
+    activeAskSessionId.value = session.id
+  }
+  const session = askSessions.value.find((item) => item.id === activeAskSessionId.value)
+  if (session && session.messages.length === 0) session.title = question.slice(0, 48)
+  if (session) {
+    session.libraryId = selectedLibraryId.value
+    session.acrossLibraries = askAcrossLibraries.value
+  }
   askDraft.value = ''
   askError.value = ''
   askMessages.value.push({ role: 'user', content: question })
@@ -764,6 +963,7 @@ async function submitAsk() {
   })
   const assistantIndex = askMessages.value.length - 1
   const assistant = askMessages.value[assistantIndex]
+  saveActiveAskSession()
   askBusy.value = true
   scrollMessages()
   const controller = new AbortController()
@@ -773,21 +973,24 @@ async function submitAsk() {
       '/api/knowledge/ask/stream',
       {
         question,
-        library_id: searchAcrossLibraries.value ? null : selectedLibraryId.value,
+        library_id: askAcrossLibraries.value ? null : selectedLibraryId.value,
         top_k: 6,
       },
       (event) => {
         if (event.meta) {
           assistant.sources = event.meta.sources || []
           assistant.model = event.meta.model || ''
+          saveActiveAskSession()
           scrollMessages()
         }
         if (typeof event.delta === 'string') {
           assistant.content += event.delta
+          saveActiveAskSession()
           scrollMessages()
         }
         if (event.error) {
           assistant.error = event.error.message || '回答生成失败'
+          saveActiveAskSession()
         }
       },
       { signal: controller.signal },
@@ -802,6 +1005,7 @@ async function submitAsk() {
   } finally {
     askBusy.value = false
     askAbortController = null
+    saveActiveAskSession()
     scrollMessages()
   }
 }
@@ -818,6 +1022,11 @@ function retryLastAsk() {
 }
 
 function onKeydown(event) {
+  if (event.key === 'Escape' && activeReviewImportId.value) {
+    event.preventDefault()
+    closeImportReview()
+    return
+  }
   if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && askDraft.value.trim()) {
     event.preventDefault()
     submitAsk()
@@ -837,6 +1046,18 @@ function onKeydown(event) {
 }
 
 onMounted(() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(ASK_HISTORY_KEY) || '[]')
+    askSessions.value = Array.isArray(saved) ? saved : []
+    const latest = askSessions.value[0]
+    if (latest) {
+      activeAskSessionId.value = latest.id
+      askMessages.value = latest.messages || []
+      askAcrossLibraries.value = Boolean(latest.acrossLibraries)
+    }
+  } catch (error) {
+    askSessions.value = []
+  }
   loadAll()
   window.addEventListener('keydown', onKeydown)
 })
@@ -893,8 +1114,11 @@ onBeforeUnmount(() => {
       <button type="button" :class="{ active: mobilePane === 'reader' }" @click="setMobilePane('reader')">
         <BookOpenText :size="14" /><span>阅读</span><small>{{ activeDocument ? padIndex(activeDocumentIndex + 1) : '—' }}</small>
       </button>
-      <button type="button" :class="{ active: mobilePane === 'ask' }" @click="setMobilePane('ask')">
-        <Sparkles :size="14" /><span>检索问答</span><small>{{ searchResults.length || totalAskSources }}</small>
+      <button type="button" :class="{ active: mobilePane === 'ask' && railMode === 'search' }" @click="setRailMode('search')">
+        <Search :size="14" /><span>检索</span><small>{{ searchResults.length }}</small>
+      </button>
+      <button type="button" :class="{ active: mobilePane === 'ask' && railMode === 'ask' }" @click="setRailMode('ask')">
+        <Sparkles :size="14" /><span>问答</span><small>{{ totalAskSources }}</small>
       </button>
     </nav>
 
@@ -979,22 +1203,15 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <section v-if="imports.length" class="kb-import-queue" aria-label="资料导入状态">
-          <article v-for="item in imports" :key="item.id" class="kb-import-item">
+        <section v-if="visibleImports.length" class="kb-import-queue" aria-label="资料导入状态">
+          <article v-for="item in visibleImports" :key="item.id" class="kb-import-item">
             <header>
               <strong>{{ item.filename }}</strong>
-              <span :class="'status-' + item.status">{{ ({ parsing: '解析中', pending: '待确认', indexed: '已入库', failed: '失败' })[item.status] || item.status }}</span>
+              <span :class="'status-' + item.status">{{ ({ uploading: '上传中', parsing: '解析中', pending: '待确认', indexed: '已入库', failed: '失败' })[item.status] || item.status }}<template v-if="item.status === 'uploading' && item.progress"> · {{ item.progress }}%</template></span>
             </header>
             <p v-if="item.error" class="kb-import-error">{{ item.error }}</p>
-            <template v-if="item.status === 'pending'">
-              <input v-model="reviewDrafts[item.id].title" aria-label="资料标题" placeholder="资料标题" maxlength="240" />
-              <input v-model="reviewDrafts[item.id].tags" aria-label="标签" placeholder="标签，用逗号分隔" />
-              <div class="kb-import-preview" v-html="renderMarkdown(item.text.slice(0, 5000))"></div>
-              <footer>
-                <button type="button" :disabled="reviewingImportId === item.id" @click="confirmImport(item)">确认入库</button>
-                <button type="button" @click="cancelImport(item)">取消</button>
-              </footer>
-            </template>
+            <div v-if="item.status === 'uploading'" class="kb-import-progress"><span :style="{ width: `${item.progress || 0}%` }"></span></div>
+            <button v-if="item.status === 'pending' || (item.status === 'failed' && item.text)" type="button" class="kb-import-review-trigger" @click="openImportReview(item)">&#26597;&#30475;&#24182;&#30830;&#35748;</button>
             <button v-else-if="item.status !== 'indexed'" type="button" @click="cancelImport(item)">移除</button>
           </article>
         </section>
@@ -1144,9 +1361,12 @@ onBeforeUnmount(() => {
         <div class="kb-rail-head">
           <div v-if="!railCollapsed" class="kb-rail-heading">
             <span class="kb-section-code">03 / RETRIEVAL</span>
-            <strong>检索轨道</strong>
+            <div class="kb-rail-tabs" role="tablist" aria-label="知识库工具">
+              <button type="button" role="tab" :aria-selected="railMode === 'search'" :class="{ active: railMode === 'search' }" @click="setRailMode('search')"><Search :size="13" />检索</button>
+              <button type="button" role="tab" :aria-selected="railMode === 'ask'" :class="{ active: railMode === 'ask' }" @click="setRailMode('ask')"><Sparkles :size="13" />资料问答</button>
+            </div>
           </div>
-          <span v-else class="kb-rail-vertical">RETRIEVAL</span>
+          <span v-else class="kb-rail-vertical">{{ railMode === 'search' ? 'SEARCH' : 'ASK' }}</span>
           <button class="kb-icon-btn" type="button" :aria-label="railCollapsed ? '展开' : '收起'" @click="toggleRail">
             <PanelRightOpen v-if="railCollapsed" :size="16" />
             <PanelRightClose v-else :size="16" />
@@ -1155,7 +1375,7 @@ onBeforeUnmount(() => {
 
         <div v-if="!railCollapsed" class="kb-rail-body">
           <div class="kb-rail-scroll">
-            <section class="kb-search-section">
+            <section v-if="railMode === 'search'" class="kb-search-section">
               <div class="kb-rail-section-title">
                 <span><Search :size="13" />全文检索</span>
                 <button type="button" @click="toggleSearchScope">
@@ -1192,16 +1412,22 @@ onBeforeUnmount(() => {
               </div>
             </section>
 
-            <section class="kb-ask-section">
-              <div class="kb-rail-section-title ask">
-                <span><Sparkles :size="13" />资料问答</span>
-                <small>{{ totalAskSources }} 引用</small>
+            <section v-else class="kb-ask-section">
+              <div class="kb-ask-toolbar">
+                <div>
+                  <span class="kb-section-code">KNOWLEDGE CHAT</span>
+                  <strong>{{ askSessions.find((item) => item.id === activeAskSessionId)?.title || '新对话' }}</strong>
+                </div>
+                <div class="kb-ask-toolbar-actions">
+                  <button class="kb-icon-btn" type="button" aria-label="新建对话" title="新建对话" :disabled="askBusy" @click="startAskSession"><MessageSquarePlus :size="15" /></button>
+                  <button class="kb-icon-btn" type="button" aria-label="会话记录" title="会话记录" @click="askHistoryOpen = true"><PanelRightOpen :size="15" /></button>
+                </div>
               </div>
               <div ref="messageScroll" class="kb-ask-stream">
                 <div v-if="!askMessages.length" class="kb-ask-empty">
                   <div class="kb-ask-orbit"><span></span><Sparkles :size="18" /></div>
                   <strong>让答案落回资料</strong>
-                  <p>问题会先经过全文切片检索，再交给模型组织回答。</p>
+                  <p>答案会结合已入库资料生成，并附上可跳转的来源。</p>
                   <div class="kb-suggestions">
                     <button type="button" @click="useSuggestion('这份资料的核心结论是什么？')">核心结论</button>
                     <button type="button" @click="useSuggestion('把资料中的关键步骤整理成清单。')">整理步骤</button>
@@ -1211,16 +1437,18 @@ onBeforeUnmount(() => {
 
                 <article v-for="(message, index) in askMessages" :key="index" class="kb-message" :class="message.role">
                   <template v-if="message.role === 'user'">
-                    <span class="kb-message-mark">Q</span>
-                    <p>{{ message.content }}</p>
+                    <div class="kb-message-avatar user" aria-label="用户"><UserRound :size="15" /></div>
+                    <div class="kb-message-bubble user">{{ message.content }}</div>
                   </template>
                   <template v-else>
+                    <div class="kb-message-avatar assistant" aria-label="资料助手"><Sparkles :size="15" /></div>
+                    <div class="kb-message-bubble assistant">
                     <div class="kb-answer-head">
                       <span><Sparkles :size="13" />{{ message.model || '资料助手' }}</span>
                       <small v-if="message.sources.length">{{ message.sources.length }} 条来源</small>
                     </div>
                     <div v-if="message.content" class="kb-answer-copy">
-                      <template v-for="(part, partIndex) in citationParts(message.content)" :key="partIndex">
+                      <template v-for="(part, partIndex) in citationParts(plainTextAnswer(message.content, index))" :key="partIndex">
                         <button v-if="part.type === 'citation'" class="kb-citation" type="button" @click="openCitation(message, part.index)">[{{ part.number }}]</button>
                         <span v-else>{{ part.text }}</span>
                       </template>
@@ -1237,6 +1465,7 @@ onBeforeUnmount(() => {
                       {{ message.error }}
                       <button type="button" @click="retryLastAsk">重新提问</button>
                     </div>
+                    </div>
                   </template>
                 </article>
               </div>
@@ -1244,7 +1473,7 @@ onBeforeUnmount(() => {
               <form class="kb-ask-composer" @submit.prevent="submitAsk">
                 <textarea ref="askInput" v-model="askDraft" rows="2" maxlength="2000" placeholder="基于当前资料提问…" aria-label="基于资料提问"></textarea>
                 <div class="kb-composer-foot">
-                  <span>{{ searchAcrossLibraries ? '范围：全部资料' : `范围：${activeLibrary?.name || '当前资料库'}` }}</span>
+                  <button class="kb-ask-scope" type="button" @click="toggleAskScope">{{ askAcrossLibraries ? '范围：全部资料' : `范围：${activeLibrary?.name || '当前资料库'}` }}</button>
                   <span class="kb-composer-hint">Ctrl ↵</span>
                   <button v-if="askBusy" class="kb-stop-btn" type="button" aria-label="停止生成" @click="stopAsk"><CircleStop :size="15" /></button>
                   <button v-else class="kb-send-btn" type="submit" :disabled="!askDraft.trim() || !stats.documents" aria-label="发送问题"><Send :size="15" /></button>
@@ -1255,6 +1484,28 @@ onBeforeUnmount(() => {
         </div>
       </aside>
     </div>
+
+    <Teleport to="body">
+      <div v-if="askHistoryOpen" class="kb-history-overlay" @mousedown.self="askHistoryOpen = false">
+        <aside class="kb-history-drawer" role="dialog" aria-modal="true" aria-labelledby="kb-history-title">
+          <header>
+            <div><span class="kb-section-code">SAVED CONVERSATIONS</span><h2 id="kb-history-title">问答记录</h2></div>
+            <button class="kb-icon-btn" type="button" aria-label="关闭会话记录" @click="askHistoryOpen = false"><X :size="17" /></button>
+          </header>
+          <button class="kb-history-new" type="button" :disabled="askBusy" @click="startAskSession"><MessageSquarePlus :size="15" />新建对话</button>
+          <div v-if="!askSessions.length" class="kb-history-empty">还没有保存的问答记录</div>
+          <div v-else class="kb-history-list">
+            <article v-for="session in askSessions" :key="session.id" class="kb-history-item" :class="{ active: activeAskSessionId === session.id }">
+              <button class="kb-history-open" type="button" @click="openAskSession(session)">
+                <strong>{{ session.title || '新对话' }}</strong>
+                <small>{{ new Date(session.updatedAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) }} · {{ session.messages?.filter((message) => message.role === 'user').length || 0 }} 个问题</small>
+              </button>
+              <button class="kb-icon-btn danger" type="button" aria-label="删除会话" title="删除会话" :disabled="askBusy && activeAskSessionId === session.id" @click="deleteAskSession(session.id)"><Trash2 :size="14" /></button>
+            </article>
+          </div>
+        </aside>
+      </div>
+    </Teleport>
 
     <input
       ref="fileInput"
@@ -1278,5 +1529,40 @@ onBeforeUnmount(() => {
       <LoaderCircle class="spin" :size="14" />
       <span>{{ importLabel }}</span>
     </div>
+
+    <Teleport to="body">
+      <div v-if="activeReviewImport" class="kb-review-overlay" @mousedown.self="closeImportReview">
+        <section class="kb-review-dialog" role="dialog" aria-modal="true" aria-labelledby="kb-review-title">
+          <header class="kb-review-head">
+            <div>
+              <span class="kb-review-status">&#24453;&#30830;&#35748;&#20837;&#24211;</span>
+              <h2 id="kb-review-title">&#30830;&#35748;&#36164;&#26009;&#20837;&#24211;</h2>
+              <p>{{ activeReviewImport.filename }}</p>
+            </div>
+            <button class="kb-icon-btn" type="button" aria-label="&#20851;&#38381;" title="&#20851;&#38381;" @click="closeImportReview"><X :size="17" /></button>
+          </header>
+          <div class="kb-review-fields">
+            <label>&#26631;&#39064;
+              <input ref="reviewTitleInput" v-model="reviewDrafts[activeReviewImport.id].title" aria-label="&#36164;&#26009;&#26631;&#39064;" placeholder="&#36164;&#26009;&#26631;&#39064;" maxlength="240" />
+            </label>
+            <label>&#26631;&#31614;
+              <input v-model="reviewDrafts[activeReviewImport.id].tags" aria-label="&#26631;&#31614;" placeholder="&#26631;&#31614;&#65292;&#29992;&#36887;&#21495;&#20998;&#38548;" />
+            </label>
+          </div>
+          <div class="kb-review-preview-label"><strong>&#25991;&#26412;&#39044;&#35272;</strong><span>{{ formatNumber(activeReviewImport.text?.length || 0) }} &#23383;</span></div>
+          <div class="kb-review-preview" v-html="renderMarkdown(activeReviewImport.text || '')"></div>
+          <footer class="kb-review-actions">
+            <button type="button" class="kb-review-cancel" :disabled="reviewingImportId === activeReviewImport.id" @click="cancelImport(activeReviewImport); closeImportReview()">&#21462;&#28040;&#23548;&#20837;</button>
+            <span></span>
+            <button type="button" class="kb-review-dismiss" :disabled="reviewingImportId === activeReviewImport.id" @click="closeImportReview">&#31245;&#21518;&#22788;&#29702;</button>
+            <button type="button" class="kb-review-confirm" :disabled="reviewingImportId === activeReviewImport.id" @click="confirmImport(activeReviewImport)">
+              <LoaderCircle v-if="reviewingImportId === activeReviewImport.id" class="spin" :size="14" />
+              <span v-if="reviewingImportId === activeReviewImport.id">&#27491;&#22312;&#20837;&#24211;</span>
+              <span v-else>&#30830;&#35748;&#20837;&#24211;</span>
+            </button>
+          </footer>
+        </section>
+      </div>
+    </Teleport>
   </div>
 </template>

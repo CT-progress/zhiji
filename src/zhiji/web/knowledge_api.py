@@ -121,6 +121,7 @@ def _build_ask_messages(question: str, sources: list[dict]) -> list[dict]:
     system = (
         "你是知记的知识库问答助手。只依据给出的资料片段回答，不要编造资料中没有的事实。\n"
         "回答使用中文，结构清晰。引用资料时必须在句末标注对应的 [编号]，可同时引用多个编号。\n"
+        "默认使用纯文本回答，不要使用 Markdown 标题、列表、表格、加粗或代码围栏；只有用户明确要求 Markdown 格式时才使用 Markdown。\n"
         "如果资料不足，明确说明“现有资料不足以回答”，并指出还需要补充什么。\n\n"
         "可用资料：\n\n"
         + "\n\n".join(context)
