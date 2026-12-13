@@ -35,8 +35,8 @@ from zhiji.storage.knowledge_repository import (
     document_to_dict,
     library_to_dict,
 )
-from zhiji.storage.tables import KnowledgeDocumentRow, KnowledgeImportRow
 from zhiji.storage.note_repository import NoteRepository
+from zhiji.storage.tables import KnowledgeImportRow
 
 _QUEUE_EMPTY = object()
 logger = logging.getLogger(__name__)
@@ -530,22 +530,23 @@ def create_knowledge_router(
                 session.flush()
                 return {"import": import_payload(row)}
         except Exception as exc:  # noqa: BLE001 - parser libraries expose format-specific exception types
-            with database.session_scope() as session:
-                if KnowledgeRepository(session).get_library(library_id, user_id=scope) is None:
-                    raise HTTPException(status_code=404, detail="资料库不存在")
-                row = KnowledgeImportRow(
-                    id=import_id, library_id=library_id, user_id=scope,
-                    filename=safe_name, title=PurePath(safe_name).stem[:240],
-                    mime_type=mimetypes.guess_type(safe_name)[0] or "application/octet-stream",
-                    size=len(data), status="failed", error_code="parse_failed", error=str(exc),
-                )
-                session.add(row)
-                session.flush()
-                return {"import": import_payload(row)}
-        except Exception:
-            if key and original_files_dir is not None:
-                (original_files_dir / f"pending-{key}").unlink(missing_ok=True)
-            raise
+            try:
+                with database.session_scope() as session:
+                    if KnowledgeRepository(session).get_library(library_id, user_id=scope) is None:
+                        raise HTTPException(status_code=404, detail="资料库不存在")
+                    row = KnowledgeImportRow(
+                        id=import_id, library_id=library_id, user_id=scope,
+                        filename=safe_name, title=PurePath(safe_name).stem[:240],
+                        mime_type=mimetypes.guess_type(safe_name)[0] or "application/octet-stream",
+                        size=len(data), status="failed", error_code="parse_failed", error=str(exc),
+                    )
+                    session.add(row)
+                    session.flush()
+                    return {"import": import_payload(row)}
+            except Exception:
+                if key and original_files_dir is not None:
+                    (original_files_dir / f"pending-{key}").unlink(missing_ok=True)
+                raise
 
     @router.patch("/api/knowledge/imports/{import_id}")
     def review_import(import_id: str, payload: ImportReview, request: Request) -> dict:

@@ -47,7 +47,7 @@ def encode_texts(texts: Sequence[str], *, is_query: bool = False) -> list[list[f
                         local_files_only=True,
                         device=os.getenv(DEVICE_ENV) or None,
                     )
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     raise EmbeddingUnavailable(
                         f"Unable to load local embedding model {model_id()}: {exc}"
                     ) from exc
@@ -60,6 +60,6 @@ def encode_texts(texts: Sequence[str], *, is_query: bool = False) -> list[list[f
             show_progress_bar=False,
             **({"prompt_name": "query"} if is_query else {}),
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise EmbeddingUnavailable(f"Local embedding failed: {exc}") from exc
     return [[float(value) for value in row] for row in result]
