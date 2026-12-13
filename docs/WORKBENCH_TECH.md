@@ -1,6 +1,6 @@
 # 知记工作台 · 技术基线
 
-> 版本：v0.3（2026-10-27） · 与 `WORKBENCH_PRODUCT.md` 配套
+> 版本：v0.4（2026-12-13） · 与 `WORKBENCH_PRODUCT.md` 配套
 > 当前进度：阶段 A/B 完成；阶段 C 的 ① 视频解析、② 笔记与待办、③ 知识库、④ 文档助手、⑤ 媒体工坊 MVP 已落地；v0.1.0 桌面 Web 发布候选验收已通过，Docker 真构建待 CI 收口。
 
 ## 技术栈
@@ -10,14 +10,14 @@
 | 后端 | **Python 3.12 + FastAPI** | `src/zhiji/web/app.py` 统一挂载原业务、笔记、知识库、文档与媒体路由 |
 | ORM | **SQLAlchemy 2.x（声明式）** | `src/zhiji/storage/tables.py` 按工作区扩表，仓储层在 `storage/` |
 | 数据库 | **SQLite（默认）/ PostgreSQL（可切）** | 本地默认 `data/zhiji.db` |
-| 任务队列 | **进程内 `TaskWorker`** | 媒体处理通过 `tasks` 表异步执行并可取消；知识库文本导入与文档单篇协作同步完成，批量解析和 `doc_jobs` 后续接任务队列 |
+| 任务队列 | **进程内 `TaskWorker` + 知识库索引队列** | 媒体任务通过 `tasks` 表执行；知识库向量索引状态和批次暂存持久化到数据库，支持排队、进度查看和失败重试 |
 | 前端 | **Vue 3 + Vite + Pinia** | `frontend/src/`；Bento 首页 + Dot Dock + 焦点工作区模式 |
 | 静态托管 | **FastAPI 托管 `frontend/dist/`** | 开发时 Vite `:5173` 反代 FastAPI `:8000`，生产直接由 FastAPI 提供构建产物 |
 | 构建与交付 | **Node 20 + Docker 多阶段 + GitHub Actions** | 镜像构建阶段执行 `npm ci` / `npm run build`，runtime 托管 Vue 产物；quickstart 同样自动构建前端 |
 | 图标 | **lucide-vue-next** | 全站统一线性图标 |
 | 转写 | **faster-whisper（可选 `asr` 依赖）** | 视频解析与媒体工坊字幕共用；未安装时字幕动作置灰或明确报错 |
 | 媒体处理 | **PyAV** | 进程内探测、抽音轨、转码、裁剪；随 Python 依赖安装，不调用系统 FFmpeg |
-| 知识检索 | **中文字符 n-gram + 128 维稳定哈希向量** | 检索与重排在本机完成，向量以 JSON 存入 SQLite |
+| 知识检索 | **BM25 + 本地 Qwen3-Embedding-4B 向量 + RRF** | BM25 倒排和语义向量均保存在应用数据库；向量模型为可选本地依赖，失效时退回 BM25 |
 | 凭据安全 | **AES-GCM 加密入库** | Key / Cookie 只存密文，界面只显掩码 |
 
 ## 模块边界
@@ -38,7 +38,8 @@ src/zhiji/
 │   ├── docs_api.py               # ④ /api/docs/*
 │   └── media_api.py              # ⑤ /api/media/*
 ├── media_service.py              # PyAV 探测 / 转码 / 抽音轨 / 裁剪 / SRT
-├── knowledge.py                  # 文本提取、切片、分词、哈希向量与相关性排序
+├── knowledge.py                  # 文本规范化、切片与检索辅助
+├── knowledge_embedding.py        # 本地 Sentence Transformers 向量模型
 ├── platforms/                    # ① 平台适配器
 ├── llm/                          # OpenAI 兼容客户端
 ├── writer/                       # Markdown 幂等落盘
@@ -79,7 +80,7 @@ src/zhiji/
 ### ③ 知识库
 - 资料库与资料 CRUD；TXT、Markdown、CSV、JSON、HTML 导入。
 - 按段落/句末边界切片，保留原文偏移，支持命中回跳与高亮。
-- 中文双字 n-gram + 哈希向量混合排序，并设置相关性门槛。
+- BM25 与语义向量分别召回，再以 RRF 融合；向量模型不可用时退回 BM25。
 - 原文阅读、检索轨道、引用片段、SSE 资料问答与停止生成。
 - 资料库、资料、切片全部按 `user_id` 隔离，跨用户统一返回 404。
 - PDF / Office 已接入解析器：二进制文档提取为纯文本与 Markdown 并建立索引（见 `src/zhiji/docparse.py`）。
@@ -119,7 +120,8 @@ src/zhiji/
 ## 数据放哪
 
 - 结构化数据、笔记全文、知识库原文与切片、文档正文 → SQLite。
-- 哈希向量 → `knowledge_chunks.embedding_json`，不上传第三方向量服务。
+- BM25 词项 → `knowledge_postings`；本地模型向量 → `knowledge_chunks.embedding_json`，不上传第三方向量服务。
+- 向量构建任务与暂存批次 → `knowledge_index_builds` / `knowledge_staged_embeddings`，支持任务进度和失败重试。
 - 凭据密文 → `llm_credentials` / `platform_credentials`。
 - 配置 → `config/zhiji.json` + `app_settings`。
 - 媒体原件与产物 → `data/media/<user-scope>/<media-id>/`，数据库只保存相对路径与 SHA-256。

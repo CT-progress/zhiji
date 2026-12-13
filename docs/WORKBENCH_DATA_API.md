@@ -1,6 +1,6 @@
 # 知记工作台 · 数据 / API 现状
 
-> 版本：v0.3（2026-10-27）
+> 版本：v0.4（2026-12-13）
 > 本文记录**已经落地**的表和接口；后续工作区另标「计划中」。
 > v0.1.0 验收基线：桌面 Web 发布候选验收通过；多账号数据与文件作用域、重启持久化、备份恢复、迁移幂等和全新安装均已验证，详细结果见 `RELEASE_ACCEPTANCE.md`。
 
@@ -22,8 +22,19 @@ knowledge_documents
   content_text, content_markdown, status, error, created_at, updated_at
 
 knowledge_chunks
-  id, document_id, user_id, ordinal, text, embedding_json,
-  char_count, start_offset, end_offset, created_at
+  id, document_id, user_id, ordinal, text, heading_path,
+  embedding_json, embedding_model, char_count, start_offset,
+  end_offset, page_numbers_json, created_at
+
+knowledge_postings
+  id, chunk_id, user_id, term, frequency, token_count
+
+knowledge_index_builds
+  id, user_id, library_id, document_ids_json, model_id, status,
+  total, completed, max_chunk_id, error, created_at, updated_at
+
+knowledge_staged_embeddings
+  chunk_id, build_id, model_id, embedding_json
 
 ── ④ 文档助手（已实现） ──
 documents
@@ -44,7 +55,8 @@ media_artifacts
 约定：
 
 - `knowledge_libraries → knowledge_documents → knowledge_chunks` 为级联删除。
-- 文档原文、切片文本和 128 维哈希向量均存本机数据库。
+- 文档原文、切片文本、BM25 词项、模型标识及向量均存本机数据库；向量重建期间的批次结果暂存在 `knowledge_staged_embeddings`，全部完成后再应用。
+- `knowledge_index_builds` 持久化索引任务状态和已完成切片数；队列中的任务服务重启后可重新入队，失败任务可通过重试接口继续处理已暂存批次。
 - `start_offset / end_offset` 指向规范化原文，用于检索命中回跳。
 - 所有业务行都带 `user_id`；用户作用域之外的资料统一视为不存在。`documents.source_type` 为 `blank / note / knowledge`，取材时复制正文而不是引用素材，后续编辑互不影响。
 - `media_items → media_artifacts` 为级联删除；媒体任务复用现有 `tasks` 表，没有单独的 `media_jobs` 表。`tasks.payload_json.media_id` 关联素材，任务类型为 `media.extract_audio / media.transcode / media.trim / media.transcribe`。
@@ -106,7 +118,13 @@ DELETE /api/knowledge/documents/{document_id}
 
 GET    /api/knowledge/search?q=...&library_id=...&limit=12
 POST   /api/knowledge/ask/stream                         # SSE，带引用
+POST   /api/knowledge/index-builds                       # 创建向量索引任务
+GET    /api/knowledge/index-builds                       # 查询任务和资料级进度
+GET    /api/knowledge/index-builds/{build_id}            # 查询单个任务
+POST   /api/knowledge/index-builds/{build_id}/retry      # 重试 / 续建
 ```
+
+检索可使用 BM25 + 本地 Qwen 向量并通过 RRF 融合；支持标签、来源类型和文件类型过滤，可选启用 LLM 意图分析。向量模型不可用时自动使用 BM25。索引任务以队列逐资料构建，失败或中断后的已暂存批次可重试。
 
 当前导入支持 `TXT / Markdown / CSV / JSON / HTML` 以及 `PDF / Word / PPT / Excel` 等二进制文档（解析为纯文本与 Markdown 并建立索引）。
 
@@ -168,4 +186,4 @@ DELETE /api/media/artifacts/{artifact_id}
 - 知识库文本导入与文档 AI 协作当前同步或 SSE 完成；媒体处理走 `tasks` 表异步执行，提交后返回 `task` 并轮询进度。
 - 流式结果统一走 SSE；长任务进度沿用任务轮询接口。
 - 媒体原件与产物落 `data/media/` 下对应工作区目录，库里只存相对 `storage_path` + `sha256`。
-- 不引入外部向量服务：当前哈希向量随切片存在 SQLite 中，检索在本机进程内完成。
+- 不依赖外部向量服务：BM25 倒排数据与本地 Qwen 向量持久化在应用数据库中，向量召回在本机进程内完成。

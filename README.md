@@ -27,7 +27,7 @@ flowchart LR
 - **四平台视频解析**：抖音、B 站、知乎、小红书；粘贴链接后流式生成笔记，并支持继续追问与修改。
 - **桌面工作台外壳**：Bento 首页、Dot Dock、Focus Mode 与统一会话抽屉；面向 1280×800 及以上桌面视口。
 - **笔记与待办**：笔记 CRUD、标签、置顶、自动保存；待办优先级、截止日期、关联笔记与完成进度。
-- **本地知识库**：资料导入、原文阅读、混合检索、引用片段与 SSE 资料问答。
+- **本地知识库**：支持本地 Qwen 向量 + BM25 混合检索、资料来源定位与关键词高亮、SSE 引用问答，以及可排队、可查看进度和重试的向量索引任务。
 - **文档助手**：单文档 CRUD、自动保存、笔记 / 知识库取材、SSE 总结问答续写润色与 Markdown 导出。
 - **文档工作区 Agent 面板（M1）**：在文档工作区内调用 Agent 进行改写 / 总结 / 续写；支持选区钉住、流式 diff 提案（改正文经 update_document 产出可确认差异）、工具调用轨迹展示与一键转待办。
 - **媒体工坊**：图片 / 音视频上传预览、搜索重命名、异步抽音轨 / 转码 / 裁剪、可选 Whisper 字幕与产物下载。
@@ -46,6 +46,8 @@ flowchart LR
 | [五个工具说明](docs/WORKBENCH_TOOLS.md) | 视频解析、笔记待办、知识库、文档助手、媒体工坊的原理与技术栈 |
 | [数据 / API 现状](docs/WORKBENCH_DATA_API.md) | 已落地数据表与接口 |
 | [外部依赖](docs/WORKBENCH_DEPS.md) | 本机工具、在线服务与降级策略 |
+| [知识库混合检索运行说明](docs/KNOWLEDGE_HYBRID_RETRIEVAL_RUNBOOK.md) | 向量模型安装、离线加载、索引构建与检索过滤 |
+| [知识库混合检索任务书](docs/KNOWLEDGE_HYBRID_RETRIEVAL_TASK.md) | 混合检索、切块、排序与意图分析的设计目标 |
 | [部署指南](docs/DEPLOY.md) | Docker Compose、本机运行、备份恢复、PostgreSQL 与 Obsidian |
 | [发布验收](docs/RELEASE_ACCEPTANCE.md) | v0.1.0 验收范围、结果、证据与复跑命令 |
 | [演示指南](docs/DEMO.md) | 从启动到生成笔记的短演示流程 |
@@ -93,6 +95,15 @@ cd ..
 zhiji web
 ```
 
+知识库的 BM25 检索不需要额外安装模型。启用本地语义向量检索时，再安装可选依赖并按运行手册下载模型：
+
+```powershell
+pip install -e ".[embedding]"
+hf download Qwen/Qwen3-Embedding-4B --revision 5cf2132
+```
+
+模型只从本机 Hugging Face 缓存加载。模型未安装或加载失败时，知识库检索会继续使用 BM25。详细配置与索引构建方式见[知识库混合检索运行说明](docs/KNOWLEDGE_HYBRID_RETRIEVAL_RUNBOOK.md)。
+
 冒烟测试需先启动服务：
 
 ```powershell
@@ -135,7 +146,8 @@ src/zhiji/
 ├── worker/                    # 进程内长任务执行
 ├── security/                  # 凭据加解密
 ├── storage/                   # ORM 表、仓储与用户作用域
-├── knowledge.py               # 切片、检索与哈希向量
+├── knowledge.py               # 文本处理、切片与检索辅助
+├── knowledge_embedding.py     # 本地语义向量模型加载
 └── media_service.py           # PyAV 媒体处理
 
 docs/                          # 当前工作台文档
@@ -173,6 +185,7 @@ CI 在 Ubuntu / Windows × Python 3.11 / 3.12 上运行 Ruff、mypy 与 pytest�
 - [x] v0.1.0：桌面工作台与五个工作区（视频解析 / 笔记待办 / 知识库 / 文档助手 / 媒体工坊）MVP、多用户隔离、自托管发布候选验收
 - [x] 笔记与待办：提醒、日历、习惯打卡、视频结果导入笔记
 - [x] 知识库：PDF / Office 解析、知记笔记自动入库
+- [x] 知识库：BM25 + 本地语义向量混合检索、索引任务排队与进度查看、来源定位与关键词高亮
 - [x] 文档助手：批处理、复杂格式转换与异步文档任务
 - [x] 媒体工坊：批量处理、复杂滤镜与更多导出格式
 - [x] M1：文档工作区 Agent 面板（真流式改稿、转待办 chip、故事 8/9 补验）
