@@ -499,7 +499,7 @@ class KnowledgeImportRow(Base):
 
 
 class KnowledgeChunkRow(Base):
-    """资料切片：保存检索文本、原文位置和本地哈希向量。"""
+    """资料切片：保存检索文本、原文位置及版本化语义向量。"""
 
     __tablename__ = "knowledge_chunks"
 
@@ -513,6 +513,8 @@ class KnowledgeChunkRow(Base):
     ordinal: Mapped[int] = mapped_column(Integer, default=0)
     text: Mapped[str] = mapped_column(Text)
     embedding_json: Mapped[str] = mapped_column(Text, default="[]")
+    embedding_model: Mapped[str] = mapped_column(String(160), default="")
+    heading_path: Mapped[str] = mapped_column(Text, default="")
     char_count: Mapped[int] = mapped_column(Integer, default=0)
     start_offset: Mapped[int] = mapped_column(Integer, default=0)
     end_offset: Mapped[int] = mapped_column(Integer, default=0)
@@ -521,6 +523,54 @@ class KnowledgeChunkRow(Base):
 
     def __repr__(self) -> str:
         return f"<KnowledgeChunkRow id={self.id!r} document_id={self.document_id!r}>"
+
+
+class KnowledgePostingRow(Base):
+    """BM25 倒排索引中的一个切片词项。"""
+
+    __tablename__ = "knowledge_postings"
+    __table_args__ = (UniqueConstraint("chunk_id", "term", name="uq_knowledge_posting"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chunk_id: Mapped[int] = mapped_column(
+        ForeignKey("knowledge_chunks.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[str | None] = mapped_column(String(36), index=True, default=None)
+    term: Mapped[str] = mapped_column(String(80), index=True)
+    frequency: Mapped[int] = mapped_column(Integer, default=1)
+    token_count: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class KnowledgeIndexBuildRow(Base):
+    """Persisted vector-index rebuild progress."""
+
+    __tablename__ = "knowledge_index_builds"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), index=True, default=None)
+    library_id: Mapped[str | None] = mapped_column(String(36), index=True, default=None)
+    document_ids_json: Mapped[str] = mapped_column(Text, default='[]')
+    model_id: Mapped[str] = mapped_column(String(160))
+    status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    completed: Mapped[int] = mapped_column(Integer, default=0)
+    max_chunk_id: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class KnowledgeStagedEmbeddingRow(Base):
+    """Staged vectors do not affect searches until the build commits."""
+
+    __tablename__ = "knowledge_staged_embeddings"
+
+    chunk_id: Mapped[int] = mapped_column(
+        ForeignKey("knowledge_chunks.id", ondelete="CASCADE"), primary_key=True
+    )
+    build_id: Mapped[str] = mapped_column(String(36), index=True)
+    model_id: Mapped[str] = mapped_column(String(160))
+    embedding_json: Mapped[str] = mapped_column(Text)
 
 
 class AgentRunRow(Base):

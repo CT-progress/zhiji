@@ -9,13 +9,14 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Engine, create_engine, event, inspect
+from sqlalchemy import Engine, create_engine, event, inspect, insert, select
 from sqlalchemy.exc import ArgumentError, NoSuchModuleError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from zhiji.errors import StorageError
-from zhiji.storage.tables import Base
+from zhiji.knowledge import tokenize
+from zhiji.storage.tables import Base, KnowledgeChunkRow, KnowledgePostingRow
 
 #: 项目根目录。这里本地定义，避免 db <- config <- storage 的循环导入。
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -100,9 +101,52 @@ class Database:
     def create_all(self) -> None:
         """按 ORM 定义建表（幂等），并为早期版本的库补上后续新增列与索引。"""
 
+        had_postings = "knowledge_postings" in inspect(self.engine).get_table_names()
         Base.metadata.create_all(self.engine)
         self._ensure_added_columns()
         self._ensure_added_indexes()
+        if not had_postings:
+            self._backfill_knowledge_postings()
+
+    def _backfill_knowledge_postings(self) -> None:
+        """首次升级时为已有切片建立 BM25 倒排词项，事务失败可整体重试。"""
+
+        columns = (
+            KnowledgeChunkRow.id,
+            KnowledgeChunkRow.text,
+            KnowledgeChunkRow.heading_path,
+            KnowledgeChunkRow.user_id,
+        )
+        last_id = 0
+        with self.engine.begin() as conn:
+            while True:
+                rows = conn.execute(
+                    select(*columns)
+                    .where(KnowledgeChunkRow.id > last_id)
+                    .order_by(KnowledgeChunkRow.id)
+                    .limit(500)
+                ).all()
+                if not rows:
+                    break
+                postings: list[dict[str, Any]] = []
+                for chunk_id, text, heading_path, user_id in rows:
+                    frequencies: dict[str, int] = {}
+                    terms = tokenize(f"{heading_path}\n{text}" if heading_path else text)
+                    for term in terms:
+                        frequencies[term] = frequencies.get(term, 0) + 1
+                    postings.extend(
+                        {
+                            "chunk_id": chunk_id,
+                            "user_id": user_id,
+                            "term": term,
+                            "frequency": frequency,
+                            "token_count": len(terms),
+                        }
+                        for term, frequency in frequencies.items()
+                    )
+                if postings:
+                    conn.execute(insert(KnowledgePostingRow), postings)
+                last_id = rows[-1][0]
 
     #: 后续版本新增的「可空」列：建表无法补列，这里做幂等的轻量迁移。
     #: 元组含义为 (表名, 列名, 列类型, 是否建索引)。
@@ -133,6 +177,10 @@ class Database:
         ("knowledge_documents", "original_file_key", "VARCHAR(80)", False),
         ("knowledge_documents", "tags_json", "TEXT", False),
         ("knowledge_chunks", "page_numbers_json", "TEXT", False),
+        ("knowledge_chunks", "embedding_model", "VARCHAR(160)", False),
+        ("knowledge_chunks", "heading_path", "TEXT", False),
+        ("knowledge_index_builds", "max_chunk_id", "INTEGER", False),
+        ("knowledge_index_builds", "document_ids_json", "TEXT", False),
     )
 
     #: 后续版本新增的索引。ORM 定义里的索引由 create_all 建好，这里补齐
@@ -167,6 +215,8 @@ class Database:
     #: 元组含义为 (表名, 列名, 回填值表达式)。
     _COLUMN_BACKFILLS: tuple[tuple[str, str, str], ...] = (
         ("knowledge_documents", "source_type", "'manual'"),
+        ("knowledge_chunks", "embedding_json", "'[]'"),
+        ("knowledge_chunks", "embedding_model", "''"),
     )
 
     def _ensure_added_columns(self) -> None:

@@ -60,6 +60,7 @@ from zhiji.models import LLMModelConfig, TaskStatus
 from zhiji.platforms.cookies import profile_repository, set_profile_database
 from zhiji.reminders import ReminderService
 from zhiji.storage import TaskRepository
+from zhiji.storage.knowledge_repository import KnowledgeRepository
 from zhiji.storage.scope import ANY_USER, UserScope
 from zhiji.storage.tables import TaskRow, UserRow
 from zhiji.tasks import TaskContext, TaskWorker, get_worker
@@ -458,6 +459,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        with auth_database.session_scope() as session:
+            KnowledgeRepository(session).fail_interrupted_embedding_builds()
         active = _resolve_worker()
         active.start()
         try:

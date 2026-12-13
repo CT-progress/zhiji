@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import mimetypes
 import queue
 import re
@@ -29,14 +30,18 @@ from zhiji.knowledge import (
 from zhiji.llm.client import LLMClient
 from zhiji.storage import Database
 from zhiji.storage.knowledge_repository import (
+    EmbeddingBuildConflict,
     KnowledgeRepository,
     document_to_dict,
     library_to_dict,
 )
-from zhiji.storage.tables import KnowledgeImportRow
+from zhiji.storage.tables import KnowledgeDocumentRow, KnowledgeImportRow
 from zhiji.storage.note_repository import NoteRepository
 
 _QUEUE_EMPTY = object()
+logger = logging.getLogger(__name__)
+_active_index_builds: set[str] = set()
+_active_index_builds_lock = threading.Lock()
 
 
 class LibraryCreate(BaseModel):
@@ -77,6 +82,10 @@ class AskRequest(BaseModel):
     library_id: str | None = None
     model_name: str | None = None
     top_k: int = Field(default=6, ge=1, le=12)
+    tags: list[str] = Field(default_factory=list, max_length=20)
+    source_type: str | None = Field(default=None, max_length=24)
+    mime_type: str | None = Field(default=None, max_length=120)
+    analyze_intent: bool = False
 
 
 def _sse(payload: dict) -> str:
@@ -100,14 +109,18 @@ def _library_payload(row, stats: dict[str, int] | None = None) -> dict:
     return payload
 
 
-def _document_payload(row, stats: dict[str, int] | None = None, *, content: bool = False) -> dict:
+def _document_payload(
+    row, stats: dict[str, int | str] | None = None, *, content: bool = False
+) -> dict:
     values = stats or {}
-    return document_to_dict(
+    payload = document_to_dict(
         row,
         chunk_count=values.get("chunk_count", 0),
         char_count=values.get("char_count", 0),
         include_content=content,
     )
+    payload.update({key: value for key, value in values.items() if key not in {"chunk_count", "char_count"}})
+    return payload
 
 
 def _build_ask_messages(question: str, sources: list[dict]) -> list[dict]:
@@ -143,6 +156,8 @@ def create_knowledge_router(
     """构建工作区③的知识库路由。"""
 
     router = APIRouter()
+    index_build_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+    index_worker_started = False
 
     def page_aware_chunks(text: str, chunks: list[dict]) -> list[dict]:
         headings = list(re.finditer(r"(?m)^## 第 (\d+) 页$", text))
@@ -163,6 +178,177 @@ def create_knowledge_router(
         if not key or original_files_dir is None or not re.fullmatch(r"[0-9a-f]{32}\.pdf", key):
             return None
         return original_files_dir / key
+
+    def launch_index_build(build_id: str, scope) -> bool:
+        nonlocal index_worker_started
+        with _active_index_builds_lock:
+            if build_id in _active_index_builds:
+                return False
+            _active_index_builds.add(build_id)
+
+        index_build_queue.put((build_id, scope))
+        if not index_worker_started:
+            index_worker_started = True
+
+            def run_queue() -> None:
+                while True:
+                    queued_id, queued_scope = index_build_queue.get()
+                    try:
+                        with database.session_scope() as session:
+                            KnowledgeRepository(session).run_embedding_build(
+                                queued_id, user_id=queued_scope
+                            )
+                    except Exception as exc:
+                        logger.exception("Knowledge index task failed unexpectedly: %s", queued_id)
+                        try:
+                            with database.session_scope() as session:
+                                build = KnowledgeRepository(session).embedding_build(
+                                    queued_id, user_id=queued_scope
+                                )
+                                if build and build.status in {"queued", "running"}:
+                                    build.status = "failed"
+                                    build.error = str(exc) or "Index task exited unexpectedly"
+                                    session.commit()
+                        except Exception:
+                            logger.exception("Could not persist index task failure: %s", queued_id)
+                    finally:
+                        with _active_index_builds_lock:
+                            _active_index_builds.discard(queued_id)
+                        index_build_queue.task_done()
+
+            threading.Thread(target=run_queue, name="knowledge-index-queue", daemon=True).start()
+        return True
+
+    @router.post("/api/knowledge/index-builds")
+    def create_index_build(payload: dict, request: Request) -> dict:
+        scope = scope_user(request)
+        library_id = payload.get("library_id")
+        document_ids = payload.get("document_ids")
+        if document_ids is not None and (not isinstance(document_ids, list) or not all(isinstance(item, str) for item in document_ids)):
+            raise HTTPException(status_code=400, detail="资料选择格式无效")
+        if document_ids is not None and not document_ids:
+            raise HTTPException(status_code=400, detail="请至少选择一份资料")
+        with database.session_scope() as session:
+            repo = KnowledgeRepository(session)
+            if library_id and repo.get_library(library_id, user_id=scope) is None:
+                raise HTTPException(status_code=404, detail="资料库不存在")
+            if document_ids is not None:
+                for document_id in document_ids:
+                    if repo.get_document(document_id, user_id=scope) is None:
+                        raise HTTPException(status_code=404, detail="所选资料不存在")
+            try:
+                build = repo.start_embedding_build(
+                    library_id=library_id, user_id=scope, document_ids=document_ids
+                )
+            except EmbeddingBuildConflict as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            if not build.total:
+                raise HTTPException(status_code=409, detail="所选资料没有待构建的向量切块")
+            build_id = build.id
+            response = {"id": build.id, "status": build.status, "total": build.total, "completed": 0}
+
+        launch_index_build(build_id, scope)
+        return response
+
+    @router.get("/api/knowledge/index-builds")
+    def list_index_builds(request: Request) -> dict:
+        scope = scope_user(request)
+        with database.session_scope() as session:
+            repo = KnowledgeRepository(session)
+            builds = repo.list_embedding_builds(user_id=scope)
+            status_order = {"running": 0, "queued": 1, "failed": 2}
+            builds.sort(key=lambda build: (status_order.get(build.status, 3), build.created_at))
+            documents = repo.list_documents(user_id=scope)
+            build_payloads = []
+            for build in builds:
+                selected_ids = json.loads(build.document_ids_json or "[]")
+                progress_by_document = repo.embedding_build_document_progress(build, user_id=scope)
+                task_documents = [
+                    document for document in documents
+                    if (
+                        document.id in selected_ids
+                        if selected_ids
+                        else (not build.library_id or document.library_id == build.library_id)
+                    )
+                ]
+                build_payloads.append({
+                    "id": build.id,
+                    "status": build.status,
+                    "total": build.total,
+                    "completed": build.completed,
+                    "error": build.error,
+                    "document_ids": selected_ids,
+                    "document_titles": [document.title for document in task_documents],
+                    "documents": [
+                        {
+                            "id": document.id,
+                            "title": document.title,
+                            "status": build.status,
+                            **progress_by_document.get(document.id, {"total": 0, "completed": 0}),
+                        }
+                        for document in task_documents
+                    ],
+                    "updated_at": build.updated_at.isoformat(),
+                })
+            payload = {"builds": build_payloads}
+        # The queue is process-local, while queued state is durable. Re-enqueue
+        # after a restart in creation order when the UI resumes polling.
+        queued_builds = sorted(
+            (build for build in builds if build.status == "queued"),
+            key=lambda build: build.created_at,
+        )
+        for build in queued_builds:
+            launch_index_build(build.id, scope)
+        return payload
+
+    @router.get("/api/knowledge/index-builds/{build_id}")
+    def get_index_build(build_id: str, request: Request) -> dict:
+        with database.session_scope() as session:
+            build = KnowledgeRepository(session).embedding_build(
+                build_id, user_id=scope_user(request)
+            )
+            if build is None:
+                raise HTTPException(status_code=404, detail="索引任务不存在")
+            return {
+                "id": build.id, "status": build.status, "model": build.model_id,
+                "total": build.total, "completed": build.completed, "error": build.error,
+                "document_ids": json.loads(build.document_ids_json or "[]"),
+                "updated_at": build.updated_at.isoformat(),
+            }
+
+    @router.post("/api/knowledge/index-builds/{build_id}/retry")
+    def retry_index_build(build_id: str, request: Request) -> dict:
+        scope = scope_user(request)
+        with database.session_scope() as session:
+            repo = KnowledgeRepository(session)
+            build = repo.embedding_build(build_id, user_id=scope)
+            if build is None:
+                raise HTTPException(status_code=404, detail="索引任务不存在")
+            with _active_index_builds_lock:
+                is_active = build_id in _active_index_builds
+            if build.status == "running" and is_active:
+                return {
+                    "id": build.id,
+                    "status": build.status,
+                    "total": build.total,
+                    "completed": build.completed,
+                    "document_ids": json.loads(build.document_ids_json or "[]"),
+                }
+            total = build.total
+            completed = build.completed
+            document_ids = json.loads(build.document_ids_json or "[]")
+            build.status = "queued"
+            build.error = ""
+            retry_id = build.id
+
+        launched = launch_index_build(retry_id, scope)
+        return {
+            "id": retry_id,
+            "status": "queued" if launched else "running",
+            "total": total,
+            "completed": completed,
+            "document_ids": document_ids,
+        }
 
     def import_payload(row: KnowledgeImportRow) -> dict:
         return {
@@ -276,9 +462,11 @@ def create_knowledge_router(
             repo = KnowledgeRepository(session)
             rows = repo.list_documents(library_id=library_id, user_id=scope)
             stats = repo.document_stats([row.id for row in rows], user_id=scope)
+            library_names = {row.id: row.name for row in repo.list_libraries(user_id=scope)}
             return {
                 "documents": [
-                    _document_payload(row, stats.get(row.id)) for row in rows
+                    {**_document_payload(row, stats.get(row.id)), "library_name": library_names.get(row.library_id, "")}
+                    for row in rows
                 ]
             }
 
@@ -375,6 +563,8 @@ def create_knowledge_router(
     @router.post("/api/knowledge/imports/{import_id}/confirm")
     def confirm_import(import_id: str, request: Request) -> dict:
         scope = scope_user(request)
+        build_id = None
+        response = None
         with database.session_scope() as session:
             row = session.get(KnowledgeImportRow, import_id)
             if row is None or row.user_id != scope:
@@ -404,12 +594,35 @@ def create_knowledge_router(
                 content_markdown=row.content_markdown, chunks=chunks,
                 user_id=scope, original_file_key=file_key,
                 tags=json.loads(row.tags_json or "[]"),
+                build_vectors=False,
             )
             row.status = "indexed"
             row.document_id = document.id
             row.content_text = ""
             row.content_markdown = ""
-            return {"document": _document_payload(document, {"chunk_count": len(chunks), "char_count": char_count}), "import": import_payload(row)}
+            try:
+                build = KnowledgeRepository(session).start_embedding_build(
+                    library_id=row.library_id, user_id=scope, document_ids=[document.id]
+                )
+            except EmbeddingBuildConflict as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            build_id = build.id
+            response = {
+                "document": _document_payload(
+                    document, {"chunk_count": len(chunks), "char_count": char_count}
+                ),
+                "import": import_payload(row),
+                "index_build": {
+                    "id": build.id, "status": build.status,
+                    "total": build.total, "completed": build.completed,
+                },
+            }
+
+        # Start only after the document, chunks, postings, and build are committed.
+        if build_id:
+            launch_index_build(build_id, scope)
+        assert response is not None
+        return response
 
     @router.delete("/api/knowledge/imports/{import_id}")
     def cancel_import(import_id: str, request: Request) -> dict:
@@ -675,24 +888,100 @@ def create_knowledge_router(
         request: Request,
         q: str,
         library_id: str | None = None,
+        document_id: str | None = None,
         limit: int = 12,
+        tags: str | None = None,
+        source_type: str | None = None,
+        mime_type: str | None = None,
+        analyze_intent: bool = False,
     ) -> dict:
         query = q.strip()
         if not query:
             raise HTTPException(status_code=400, detail="检索词不能为空")
         scope = scope_user(request)
+        selected_tags = [tag.strip() for tag in (tags or "").split(",") if tag.strip()]
+        intent_diagnostics: dict[str, Any] = {"status": "disabled"}
         with database.session_scope() as session:
             repo = KnowledgeRepository(session)
             if library_id and repo.get_library(library_id, user_id=scope) is None:
                 raise HTTPException(status_code=404, detail="资料库不存在")
+            if document_id and repo.get_document(document_id, user_id=scope) is None:
+                raise HTTPException(status_code=404, detail="资料不存在")
+            if analyze_intent:
+                intent_diagnostics = {"status": "fallback"}
+                try:
+                    documents = repo.list_documents(library_id=library_id, user_id=scope)
+                    known_tags = sorted(
+                        {
+                            str(tag)
+                            for document in documents
+                            for tag in json.loads(document.tags_json or "[]")
+                        }
+                    )
+                    model = resolve_model(config, None)
+                    raw_intent = LLMClient(model).complete(
+                        [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "只提取用户明确说出的知识库筛选条件。不要改写 query，不要推断条件。"
+                                    "只返回 JSON：{\"tags\":[],\"source_type\":null,\"confidence\":0}。"
+                                    "source_type 只能是 manual、note、media、doc 或 null。"
+                                    f"可用标签：{json.dumps(known_tags, ensure_ascii=False)}"
+                                ),
+                            },
+                            {"role": "user", "content": query},
+                        ],
+                        temperature=0,
+                        max_tokens=180,
+                        response_format={"type": "json_object"},
+                    )
+                    extracted = json.loads(raw_intent)
+                    confidence = float(extracted.get("confidence", 0))
+                    known_tag_keys = {tag.casefold(): tag for tag in known_tags}
+                    extracted_tags = [
+                        known_tag_keys[tag.casefold()]
+                        for tag in extracted.get("tags", [])
+                        if isinstance(tag, str) and tag.casefold() in known_tag_keys
+                    ]
+                    extracted_source = extracted.get("source_type")
+                    if confidence >= 0.75:
+                        selected_tags = selected_tags or extracted_tags
+                        if not source_type and extracted_source in {
+                            "manual", "note", "media", "doc"
+                        }:
+                            source_type = extracted_source
+                        intent_diagnostics = {
+                            "status": "applied",
+                            "confidence": confidence,
+                            "tags": selected_tags,
+                            "source_type": source_type,
+                        }
+                    else:
+                        intent_diagnostics = {
+                            "status": "low_confidence",
+                            "confidence": confidence,
+                        }
+                except Exception as exc:  # noqa: BLE001 - intent failure must not block search
+                    logger.info("知识库意图分析失败，回退原查询: %s", exc)
             results = repo.search(
                 query,
                 library_id=library_id,
+                document_id=document_id,
                 limit=min(max(limit, 5), 5),
                 group_by_document=True,
                 user_id=scope,
+                tags=selected_tags,
+                source_type=source_type,
+                mime_type=mime_type,
             )
-            return {"query": query, "results": results, "count": len(results)}
+            return {
+                "query": query,
+                "results": results,
+                "count": len(results),
+                "retrieval": getattr(repo, "retrieval_diagnostics", {}),
+                "intent": intent_diagnostics,
+            }
 
     @router.post("/api/knowledge/ask/stream")
     def ask_stream(payload: AskRequest, request: Request) -> StreamingResponse:
@@ -700,40 +989,110 @@ def create_knowledge_router(
         question = payload.question.strip()
         if not question:
             raise HTTPException(status_code=400, detail="问题不能为空")
-        with database.session_scope() as session:
-            repo = KnowledgeRepository(session)
-            if payload.library_id and repo.get_library(
-                payload.library_id, user_id=scope
-            ) is None:
-                raise HTTPException(status_code=404, detail="资料库不存在")
-            sources = repo.search(
-                question,
-                library_id=payload.library_id,
-                limit=payload.top_k,
-                user_id=scope,
-            )
-        if not sources:
-            raise HTTPException(status_code=404, detail="没有检索到可引用的资料")
-        model = resolve_model(config, payload.model_name)
-        messages = _build_ask_messages(question, sources)
 
         async def event_source():
             events: queue.Queue = queue.Queue()
             cancelled = threading.Event()
             loop = asyncio.get_running_loop()
 
+            def emit_progress(update: dict) -> None:
+                events.put({"progress": update})
+
             def work() -> None:
                 try:
-                    events.put({"meta": {"model": model.name, "sources": sources}})
+                    model = resolve_model(config, payload.model_name)
+                    intent: dict[str, Any] = {"status": "disabled"}
+                    selected_tags = list(payload.tags)
+                    selected_source = payload.source_type
+                    emit_progress({
+                        "stage": "intent",
+                        "status": "running" if payload.analyze_intent else "skipped",
+                    })
+
+                    with database.session_scope() as session:
+                        repo = KnowledgeRepository(session)
+                        if payload.library_id and repo.get_library(
+                            payload.library_id, user_id=scope
+                        ) is None:
+                            events.put({"error": {"message": "所选资料库不存在"}})
+                            return
+
+                        if payload.analyze_intent:
+                            intent = {"status": "fallback"}
+                            try:
+                                documents = repo.list_documents(
+                                    library_id=payload.library_id, user_id=scope
+                                )
+                                known_tags = sorted({
+                                    str(tag) for document in documents
+                                    for tag in json.loads(document.tags_json or "[]")
+                                })
+                                raw = LLMClient(model).complete(
+                                    [{"role": "system", "content": (
+                                        "Extract only explicit filters from the query. Return JSON "
+                                        "with tags, source_type, confidence. Allowed source_type: "
+                                        "manual, note, media, doc. Available tags: "
+                                        + json.dumps(known_tags, ensure_ascii=False)
+                                    )}, {"role": "user", "content": question}],
+                                    temperature=0,
+                                    max_tokens=180,
+                                    response_format={"type": "json_object"},
+                                )
+                                parsed = json.loads(raw)
+                                confidence = float(parsed.get("confidence", 0))
+                                tag_lookup = {tag.casefold(): tag for tag in known_tags}
+                                if confidence >= 0.75:
+                                    selected_tags = selected_tags or [
+                                        tag_lookup[tag.casefold()]
+                                        for tag in parsed.get("tags", [])
+                                        if isinstance(tag, str) and tag.casefold() in tag_lookup
+                                    ]
+                                    source_type = parsed.get("source_type")
+                                    if not selected_source and source_type in {
+                                        "manual", "note", "media", "doc"
+                                    }:
+                                        selected_source = source_type
+                                    intent = {"status": "applied", "confidence": confidence}
+                                else:
+                                    intent = {
+                                        "status": "low_confidence", "confidence": confidence
+                                    }
+                            except Exception as exc:  # noqa: BLE001
+                                logger.info("Knowledge ask intent analysis failed: %s", exc)
+                                intent = {"status": "fallback"}
+                        emit_progress({
+                            "stage": "intent", "status": "complete", "result": intent
+                        })
+                        sources = repo.search(
+                            question,
+                            library_id=payload.library_id,
+                            limit=payload.top_k,
+                            user_id=scope,
+                            tags=selected_tags,
+                            source_type=selected_source,
+                            mime_type=payload.mime_type,
+                            on_progress=emit_progress,
+                        )
+                        retrieval = getattr(repo, "retrieval_diagnostics", {})
+
+                    if not sources:
+                        events.put({"error": {"message": "没有检索到可引用的资料"}})
+                        return
+                    events.put({"meta": {
+                        "model": model.name,
+                        "sources": sources,
+                        "retrieval": retrieval,
+                        "intent": intent,
+                    }})
+                    messages = _build_ask_messages(question, sources)
                     for chunk in LLMClient(model).stream_chunks(messages):
                         if cancelled.is_set():
                             break
                         events.put({"delta": chunk})
-                    events.put({"done": True})
                 except Exception as exc:  # noqa: BLE001
                     events.put({"error": {"message": str(exc)}})
-                    events.put({"done": True})
                 finally:
+                    events.put({"done": True})
                     events.put(None)
 
             threading.Thread(target=work, daemon=True).start()
