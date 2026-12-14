@@ -134,11 +134,18 @@ def test_reminder_lifecycle_list_sync_and_fire(client: TestClient) -> None:
     assert synced.json()["enabled"] is True
     assert synced.json()["scheduled"] == 3
 
-    # 到期（过去）的提醒会被 worker 立即认领并触发。
-    fired = client.get("/api/reminders/fired", headers=headers, params={"limit": 50})
-    assert fired.status_code == 200
-    assert fired.json()["enabled"] is True
-    items = fired.json()["reminders"]
+    # sync only queues work; allow the background worker to finish the reminder.
+    deadline = time.monotonic() + 5
+    items = []
+    while time.monotonic() < deadline:
+        fired = client.get("/api/reminders/fired", headers=headers, params={"limit": 50})
+        assert fired.status_code == 200
+        assert fired.json()["enabled"] is True
+        items = fired.json()["reminders"]
+        if any(item["title"] == "过期提醒" for item in items):
+            break
+        time.sleep(0.04)
+
     assert len(items) >= 1
     assert any(item["title"] == "过期提醒" for item in items)
     assert all("task_id" in item and "fired_at" in item for item in items)
