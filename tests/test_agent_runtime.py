@@ -23,6 +23,7 @@ from zhiji.agent.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from zhiji.agent.tools.registry import ToolRegistry
 from zhiji.errors import LLMError
 from zhiji.knowledge import split_text
+from zhiji.knowledge_embedding import EmbeddingUnavailable
 from zhiji.llm.client import LLMReply, ToolCall
 from zhiji.storage.db import Database
 from zhiji.storage.doc_repository import DocRepository
@@ -999,13 +1000,23 @@ def test_search_knowledge_returns_snippet_and_source(
 
 
 def test_search_knowledge_reports_zero_hit_honestly(
-    registry: ToolRegistry, doc_id: str, database: Database
+    registry: ToolRegistry,
+    doc_id: str,
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """没命中不是错误（``ok=True``），但必须明确让模型「别编」。"""
 
     _seed_knowledge(database)
     tool = registry.get("search_knowledge")
     assert tool is not None
+
+    def embedding_unavailable(*args: Any, **kwargs: Any) -> list[list[float]]:
+        raise EmbeddingUnavailable("embedding disabled for deterministic BM25 test")
+
+    monkeypatch.setattr(
+        "zhiji.storage.knowledge_repository.encode_texts", embedding_unavailable
+    )
     result = tool.invoke({"query": "量子退火"}, _ctx(doc_id))
 
     assert result.ok is True
