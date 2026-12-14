@@ -174,9 +174,7 @@ class DocRepository:
             "documents": len(rows),
             "characters": sum(len(row.content or "") for row in rows),
             "updated_today": sum(
-                1
-                for row in rows
-                if row.updated_at and row.updated_at.date() == today
+                bool(row.updated_at and row.updated_at.date() == today) for row in rows
             ),
             "sources": sum(1 for row in rows if row.source_type != "blank"),
         }

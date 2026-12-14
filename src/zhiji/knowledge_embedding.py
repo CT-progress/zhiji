@@ -59,7 +59,7 @@ def encode_texts(texts: Sequence[str], *, is_query: bool = False) -> list[list[f
             normalize_embeddings=True,
             show_progress_bar=False,
             **({"prompt_name": "query"} if is_query else {}),
-        )
+        )  # type: ignore[call-overload]
     except Exception as exc:
         raise EmbeddingUnavailable(f"Local embedding failed: {exc}") from exc
     return [[float(value) for value in row] for row in result]

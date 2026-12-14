@@ -115,8 +115,8 @@ def _document_payload(
     values = stats or {}
     payload = document_to_dict(
         row,
-        chunk_count=values.get("chunk_count", 0),
-        char_count=values.get("char_count", 0),
+        chunk_count=int(values.get("chunk_count", 0)),
+        char_count=int(values.get("char_count", 0)),
         include_content=content,
     )
     payload.update({key: value for key, value in values.items() if key not in {"chunk_count", "char_count"}})

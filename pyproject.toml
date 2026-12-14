@@ -26,6 +26,8 @@ dependencies = [
   "bcrypt>=4.1",
   "cryptography>=42",
   "av>=14",
+  "python-docx>=1.1",
+  "Pillow>=9.1",
 ]
 
 [project.optional-dependencies]
@@ -65,6 +67,6 @@ warn_unused_ignores = true
 
 # 这些第三方库已安装但未携带类型信息（无 py.typed），跳过其内部检查
 [[tool.mypy.overrides]]
-module = ["yaml", "yt_dlp", "faster_whisper", "av"]
+module = ["yaml", "yt_dlp", "faster_whisper", "av", "docx"]
 ignore_missing_imports = true
 follow_imports = "skip"

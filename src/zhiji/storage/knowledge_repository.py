@@ -294,6 +294,8 @@ class KnowledgeRepository:
         try:
             while True:
                 build = self.embedding_build(build_id, user_id=user_id)
+                if build is None:
+                    raise RuntimeError(f"索引任务不存在：{build_id}")
                 stmt = (
                     select(KnowledgeChunkRow)
                     .where(KnowledgeChunkRow.id.in_(
@@ -319,6 +321,8 @@ class KnowledgeRepository:
                 build.updated_at = datetime.now(UTC)
                 self.session.commit()
             build = self.embedding_build(build_id, user_id=user_id)
+            if build is None:
+                raise RuntimeError(f"索引任务不存在：{build_id}")
             staged_count = self.session.scalar(
                 select(func.count()).select_from(KnowledgeStagedEmbeddingRow).where(
                     KnowledgeStagedEmbeddingRow.build_id == build_id
@@ -647,7 +651,7 @@ class KnowledgeRepository:
         )
         stmt = _apply_scope(stmt, KnowledgeChunkRow.user_id, user_id)
         rows = self.session.execute(stmt).all()
-        result = {
+        result: dict[str, dict[str, int | str]] = {
             document_id: {
                 "chunk_count": int(count), "char_count": int(chars),
                 "vector_chunk_count": int(vector_count),
@@ -866,7 +870,9 @@ class KnowledgeRepository:
                 matched_terms.setdefault(chunk_id, []).append(term)
 
         channel_limit = max(RECALL_PER_CHANNEL, min(limit * 3, 60))
-        bm25_ranked = sorted(bm25_scores, key=bm25_scores.get, reverse=True)[:channel_limit]
+        bm25_ranked = sorted(
+            bm25_scores, key=lambda chunk_id: bm25_scores[chunk_id], reverse=True
+        )[:channel_limit]
         if on_progress:
             on_progress({"stage": "bm25", "status": "complete", "candidates": len(bm25_ranked)})
         vector_ranked: list[int] = []
@@ -889,7 +895,9 @@ class KnowledgeRepository:
                 if len(vector) != len(query_vector):
                     continue
                 vector_scores[chunk.id] = sum(a * b for a, b in zip(query_vector, vector))
-            vector_ranked = sorted(vector_scores, key=vector_scores.get, reverse=True)[
+            vector_ranked = sorted(
+                vector_scores, key=lambda chunk_id: vector_scores[chunk_id], reverse=True
+            )[
                 :channel_limit
             ]
         self.retrieval_diagnostics = {
@@ -920,7 +928,7 @@ class KnowledgeRepository:
             return []
 
         maximum = 2.0 / (RRF_K + 1)
-        ranked_ids = sorted(fused, key=fused.get, reverse=True)
+        ranked_ids = sorted(fused, key=lambda chunk_id: fused[chunk_id], reverse=True)
         if on_progress:
             on_progress({
                 "stage": "fusion", "status": "complete", "candidates": len(ranked_ids),

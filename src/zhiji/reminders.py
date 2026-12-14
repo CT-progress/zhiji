@@ -227,7 +227,7 @@ class ReminderService:
                 priority=10,
                 scheduled_at=when,
                 dedupe_key=reminder_dedupe_key(item["kind"], item["id"], when),
-                user_id=None if user_id is ANY_USER else user_id,
+                user_id=user_id if isinstance(user_id, str) else None,
             )
             scheduled += 1
         return scheduled

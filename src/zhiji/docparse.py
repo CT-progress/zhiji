@@ -244,7 +244,9 @@ def _parse_odt(data: bytes) -> ParsedDocument:
         raise KnowledgeImportError(f"无法解析 ODT 内容: {exc}") from exc
     ns = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}"
     blocks: list[str] = []
-    for element in root.iter(f"{ns}p", f"{ns}h"):
+    for element in root.iter():
+        if element.tag not in {f"{ns}p", f"{ns}h"}:
+            continue
         line = "".join(element.itertext()).strip()
         if line:
             blocks.append(line)

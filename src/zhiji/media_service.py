@@ -472,7 +472,7 @@ class MediaJobService:
                         height = self._int_payload(context.payload, "height", 0)
                         if width <= 0 or height <= 0:
                             raise MediaValidationError("缩放需要 width 与 height 都大于 0")
-                        output_image = image.resize((width, height), Image.LANCZOS)
+                        output_image = image.resize((width, height), Image.Resampling.LANCZOS)
                 if context.is_cancelled():
                     raise GenerationCancelledError("图片处理已取消")
                 context.report(80)
