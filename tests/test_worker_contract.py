@@ -17,7 +17,9 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from zhiji.config import ConfigManager
 from zhiji.errors import GenerationCancelledError
+from zhiji.storage.db import Database
 from zhiji.worker.api import create_worker_app, set_service
 from zhiji.worker.callback import CallbackClient
 from zhiji.worker.models import TaskDispatch, TaskEventType
@@ -34,7 +36,7 @@ from zhiji.worker.trace import (
 # ---------------------------------------------------------------------------
 
 
-def _make_app_with_mock_service() -> tuple[TestClient, WorkerService]:
+def _make_app_with_mock_service(tmp_path) -> tuple[TestClient, WorkerService]:
     """创建带 mock 回调的 worker app，pipeline 也被 mock 掉。"""
 
     callback = CallbackClient(control_plane_url="http://mock-control-plane")
@@ -42,7 +44,11 @@ def _make_app_with_mock_service() -> tuple[TestClient, WorkerService]:
     callback._client = httpx.Client(
         transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"acknowledged": True}))
     )
-    service = WorkerService(callback=callback)
+    config_manager = ConfigManager(
+        path=tmp_path / "worker-config.json",
+        database=Database("sqlite:///:memory:"),
+    )
+    service = WorkerService(callback=callback, config_manager=config_manager)
     service._run_pipeline = MagicMock(  # type: ignore[method-assign]
         side_effect=lambda dispatch, cancel_event, trace_id: {
             "note": {"title": "test", "path": "/tmp/test.md", "platform": "douyin"}
@@ -55,8 +61,8 @@ def _make_app_with_mock_service() -> tuple[TestClient, WorkerService]:
 
 
 class TestWorkerHealth:
-    def test_health_returns_200_with_capabilities(self):
-        client, _ = _make_app_with_mock_service()
+    def test_health_returns_200_with_capabilities(self, tmp_path):
+        client, _ = _make_app_with_mock_service(tmp_path)
         resp = client.get("/internal/v1/worker/health")
         assert resp.status_code == 200
         body = resp.json()
@@ -66,8 +72,8 @@ class TestWorkerHealth:
 
 
 class TestTaskDispatch:
-    def test_dispatch_accepted(self):
-        client, _ = _make_app_with_mock_service()
+    def test_dispatch_accepted(self, tmp_path):
+        client, _ = _make_app_with_mock_service(tmp_path)
         trace_id = generate_trace_id()
         resp = client.post(
             "/internal/v1/tasks:dispatch",
@@ -87,8 +93,8 @@ class TestTaskDispatch:
         assert body["accepted"] is True
         assert body["taskId"] == "00000000-0000-0000-0000-000000000001"
 
-    def test_duplicate_dispatch_returns_409(self):
-        client, service = _make_app_with_mock_service()
+    def test_duplicate_dispatch_returns_409(self, tmp_path):
+        client, service = _make_app_with_mock_service(tmp_path)
         task_id = "00000000-0000-0000-0000-000000000002"
         trace_id = generate_trace_id()
         # mock pipeline that blocks so task stays running
@@ -126,8 +132,8 @@ class TestTaskDispatch:
         # cleanup: cancel the stuck task
         service.cancel(task_id)
 
-    def test_dispatch_missing_required_fields(self):
-        client, _ = _make_app_with_mock_service()
+    def test_dispatch_missing_required_fields(self, tmp_path):
+        client, _ = _make_app_with_mock_service(tmp_path)
         resp = client.post(
             "/internal/v1/tasks:dispatch",
             json={"taskId": "x", "type": "note.generate"},  # 缺 input, traceId, attempt
@@ -136,8 +142,8 @@ class TestTaskDispatch:
 
 
 class TestTaskCancel:
-    def test_cancel_running_task(self):
-        client, service = _make_app_with_mock_service()
+    def test_cancel_running_task(self, tmp_path):
+        client, service = _make_app_with_mock_service(tmp_path)
         task_id = "00000000-0000-0000-0000-000000000003"
         trace_id = generate_trace_id()
         # mock pipeline that blocks until cancelled
@@ -163,8 +169,8 @@ class TestTaskCancel:
         assert resp.status_code == 200
         assert resp.json()["cancelled"] is True
 
-    def test_cancel_unknown_task_returns_404(self):
-        client, _ = _make_app_with_mock_service()
+    def test_cancel_unknown_task_returns_404(self, tmp_path):
+        client, _ = _make_app_with_mock_service(tmp_path)
         resp = client.post(
             "/internal/v1/tasks/00000000-0000-0000-0000-000000000099:cancel"
         )
@@ -300,7 +306,7 @@ class TestTraceId:
         # 退出后应恢复
         assert get_trace_id() != "test-trace-id" or get_trace_id() == "test-trace-id"
 
-    def test_dispatch_propagates_trace_id_to_callback(self):
+    def test_dispatch_propagates_trace_id_to_callback(self, tmp_path):
         """验证 dispatch 请求的 trace id 透传到回调事件。"""
 
         captured_trace_ids: list[str] = []
@@ -313,7 +319,11 @@ class TestTraceId:
         callback = CallbackClient()
         callback._client = httpx.Client(transport=transport)  # type: ignore[attr-defined]
 
-        service = WorkerService(callback=callback)
+        config_manager = ConfigManager(
+            path=tmp_path / "worker-config.json",
+            database=Database("sqlite:///:memory:"),
+        )
+        service = WorkerService(callback=callback, config_manager=config_manager)
         service._run_pipeline = MagicMock(  # type: ignore[method-assign]
             side_effect=lambda dispatch, cancel_event, trace_id: {"ok": True}
         )
