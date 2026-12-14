@@ -6,7 +6,7 @@ import { useAuthStore } from '../stores/auth.js'
 import { api, streamSSE, streamGetSSE } from '../lib/api.js'
 import { renderMarkdown, stripFrontmatter } from '../lib/markdown.js'
 import ModelSelect from '../components/ModelSelect.vue'
-import { Plus, Search, Menu, Copy, Download, ExternalLink, Check, Pencil, Trash2, ArrowUp, ArrowLeft } from 'lucide-vue-next'
+import { Plus, Search, Menu, Copy, Download, ExternalLink, Check, Pencil, Trash2, ArrowUp, ArrowLeft, Database } from 'lucide-vue-next'
 
 const core = useCoreStore()
 const ui = useUiStore()
@@ -29,6 +29,9 @@ const generating = ref(false)
 const activeTaskId = ref(null)
 const activeTaskDone = ref(false)
 const busy = ref(false)
+const importingKnowledge = ref(false)
+const knowledgeImported = ref(false)
+const knowledgeNoteId = ref(null)
 const genError = ref(null)
 const warnings = ref([])
 const keyword = ref('')
@@ -60,6 +63,8 @@ function healthWarn(p) {
 function showHome() {
   view.value = 'home'
   conversationId.value = null
+  knowledgeNoteId.value = null
+  knowledgeImported.value = false
   activeConv.value = null
   activeMessages.value = []
   note.value = null
@@ -193,6 +198,42 @@ function onGenerationDone(ev) {
 }
 
 function copyNote() { navigator.clipboard.writeText(note.value.markdown).then(() => toast('已复制 Markdown')) }
+async function importToKnowledge() {
+  if (!conversationId.value || !note.value || importingKnowledge.value || knowledgeImported.value) return
+  importingKnowledge.value = true
+  try {
+    const data = await api('/api/knowledge/libraries')
+    let library = (data.libraries || []).find((item) => item.name === '视频解析笔记')
+    if (!library) {
+      const createdLibrary = await api('/api/knowledge/libraries', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: '视频解析笔记',
+          description: '由视频解析生成并经人工确认入库的笔记',
+        }),
+      })
+      library = createdLibrary.library
+    }
+    if (!knowledgeNoteId.value) {
+      const created = await api('/api/notes/from-conversation', {
+        method: 'POST',
+        body: JSON.stringify({ conversation_id: conversationId.value, title: note.value.title }),
+      })
+      knowledgeNoteId.value = created.note.id
+    }
+    await api(`/api/knowledge/libraries/${encodeURIComponent(library.id)}/from-note`, {
+      method: 'POST',
+      body: JSON.stringify({ note_id: knowledgeNoteId.value, title: note.value.title }),
+    })
+    knowledgeImported.value = true
+    toast('笔记已加入知识库')
+  } catch (err) {
+    toast('加入知识库失败：' + err.message)
+  } finally {
+    importingKnowledge.value = false
+  }
+}
+
 function downloadNote() {
   const blob = new Blob([note.value.markdown], { type: 'text/markdown;charset=utf-8' })
   const a = document.createElement('a')
@@ -217,6 +258,8 @@ function copyMessage(content) { navigator.clipboard.writeText(content).then(() =
 async function openConversation(id) {
   try {
     const data = await api('/api/conversations/' + id)
+    knowledgeNoteId.value = null
+    knowledgeImported.value = false
     let conversation = data.conversation
     const convModelOk = conversation.model_name && core.models.some((m) => m.enabled && m.name === conversation.model_name)
     if (convModelOk) core.model = conversation.model_name
@@ -407,15 +450,20 @@ onMounted(() => { restoreActiveTask().catch(() => {}) })
               <div class="note-head">
                 <span v-if="PLATFORM_BADGES[note.platform] || note.platform" class="badge">{{ PLATFORM_BADGES[note.platform] || note.platform }}</span>
                 <div class="note-title">{{ note.title || '未命名笔记' }}</div>
-                <div class="note-actions">
-                  <button class="btn" type="button" @click="copyNote"><Copy :size="14" />复制 Markdown</button>
-                  <button class="btn" type="button" @click="downloadNote"><Download :size="14" />下载 .md</button>
-                  <a v-if="note.source_url" class="btn" :href="note.source_url" target="_blank" rel="noopener"><ExternalLink :size="14" />原文</a>
-                </div>
               </div>
               <div v-if="warnings.length" class="warnings"><div v-for="(w, i) in warnings" :key="i">{{ w }}</div></div>
               <div class="note-body md" v-html="renderMarkdown(note.markdown)"></div>
               <div v-if="note.path" class="note-path">笔记文件：{{ note.path }}<template v-if="note.transcript_path"><br>转写文本：{{ note.transcript_path }}</template></div>
+              <footer class="note-actions note-actions-tail">
+                <button class="btn" type="button" :disabled="importingKnowledge || knowledgeImported" @click="importToKnowledge">
+                  <Check v-if="knowledgeImported" :size="14" />
+                  <Database v-else :size="14" />
+                  {{ knowledgeImported ? '已加入知识库' : importingKnowledge ? '正在入库…' : '加入知识库' }}
+                </button>
+                <button class="btn" type="button" @click="copyNote"><Copy :size="14" />复制 Markdown</button>
+                <button class="btn" type="button" @click="downloadNote"><Download :size="14" />下载 .md</button>
+                <a v-if="note.source_url" class="btn" :href="note.source_url" target="_blank" rel="noopener"><ExternalLink :size="14" />原文</a>
+              </footer>
             </div>
             <div v-if="note" class="section-label">基于笔记继续对话</div>
             <div id="msg-slot">

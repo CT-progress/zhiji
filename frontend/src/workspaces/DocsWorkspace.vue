@@ -1,14 +1,28 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
-  ArrowLeft, Check, CircleStop, Copy, Download, FileText, Library, LoaderCircle,
-  MessageSquareText, NotebookPen, PenLine, Plus, RotateCcw, Save, Search, Sparkles,
+  ArrowLeft, Check, Download, FileText, Library, LoaderCircle,
+  NotebookPen, PenLine, Plus, RotateCcw, Save, Search,
+  Layers, Play,
   Trash2, X,
 } from 'lucide-vue-next'
-import { api, streamSSE } from '../lib/api.js'
+import { api } from '../lib/api.js'
+import AppSelect from '../components/AppSelect.vue'
+import { useSplit } from '../lib/useSplit.js'
 import { useUiStore } from '../stores/ui.js'
+import AgentPanel from './docs/AgentPanel.vue'
+import DiffOverlay from './docs/DiffOverlay.vue'
+import { useAgentUndo } from './docs/useAgentUndo.js'
+import { useDocSelection } from './docs/useDocSelection.js'
 
 const ui = useUiStore()
+
+const {
+  style: splitStyle,
+  startDrag: startSplitDrag,
+  reset: resetSplit,
+  nudge: nudgeSplit,
+} = useSplit('docs', { left: 248, right: 320, minLeft: 190, maxLeft: 360, minRight: 260, maxRight: 480 })
 const documents = ref([])
 const sources = ref([])
 const stats = ref({ documents: 0, characters: 0, updated_today: 0, sources: 0 })
@@ -39,46 +53,61 @@ const createSearch = ref('')
 const creating = ref(false)
 const sourcesLoading = ref(false)
 const sourcesLoaded = ref(false)
+const exportFormat = ref('markdown')
+const exportMenuOpen = ref(false)
+const converting = ref(false)
+const convertFormat = ref('html')
+const batchOpen = ref(false)
+const batchSelected = ref([])
+const batchFormatOptions = [
+  { value: 'markdown', label: 'Markdown', hint: '保留结构，便于再编辑' },
+  { value: 'html', label: 'HTML', hint: '可直接在浏览器打开' },
+  { value: 'text', label: '纯文本', hint: '去掉所有格式' },
+]
+const batchFormat = ref('html')
+const batchSubmitting = ref(false)
+const batchId = ref(null)
+const batchTasks = ref([])
+const batchSummary = ref(null)
+const batchPolling = ref(null)
+const batchError = ref('')
 
-const actionMeta = {
-  summarize: {
-    index: '01', label: '总结', short: '提炼结论与待确认问题',
-    instruction: '整理这份文档的核心结论、结构化要点和需要进一步确认的问题。',
-  },
-  ask: {
-    index: '02', label: '问答', short: '只依据当前正文回答',
-    instruction: '基于当前文档回答你的问题；模型会区分文档事实与推断，并直接给出答案。',
-  },
-  continue: {
-    index: '03', label: '续写', short: '顺着当前语气继续写',
-    instruction: '顺着正文当前的思路和语气自然续写 2–4 段，不重复已有内容。',
-  },
-  polish: {
-    index: '04', label: '润色', short: '优先处理当前选区',
-    instruction: '保持事实、观点和段落结构不变，改善表达、衔接与节奏。',
-  },
-}
-const assist = reactive({
-  action: 'summarize',
-  instruction: '',
-  output: '',
-  model: '',
-  error: '',
-  running: false,
-  stopped: false,
-  sourceContent: '',
-  selectionStart: 0,
-  selectionEnd: 0,
-  selectionText: '',
-  requestedAt: '',
-})
+/**
+ * 正文版本号（替代原 `editVersion`，设计 §7.5）。
+ * 每次正文变更 +1（用户键入、粘贴、agent 应用都算），随 run 请求发给后端，
+ * 并与 `diff_proposal.base_draft_version` 比对判断提案是否过期。
+ */
+const draftVersion = ref(0)
+/** 单槽位撤销（设计 §7.4） */
+const undo = useAgentUndo()
+/** 钉住的选区（跨多轮存活，设计 §7.6） */
+const {
+  pin: pinSelectionAt,
+  clear: clearPinnedSelection,
+  reset: resetDocSelection,
+  current: currentSelection,
+  remap: remapSelectionOnApply,
+} = useDocSelection()
+/** 传给面板的选区：优先钉住的，其次瞬时选区兜底（「选完立刻发」的场景） */
+const panelSelection = computed(() => currentSelection(draft.content, selection))
+/** Agent 面板引用（对比层的确认 / 拒绝 / 重新生成要转发给它） */
+const agentPanel = ref(null)
+/** 对比层是否打开 */
+const overlayOpen = ref(false)
+/** 对比层正在展示的提案 */
+const overlayProposal = ref(null)
+/** 最近一次应用给正文的提案（`applyContent` 里重映射选区要用） */
+let lastAppliedProposal = null
+
+/** 撤销条要传给面板的状态 */
+const undoState = computed(() => ({
+  canUndo: undo.canUndo(selectedId.value),
+  remainingMs: undo.remainingMs.value,
+}))
 
 let saveTimer = null
 let savePromise = null
-let editVersion = 0
 let loadVersion = 0
-let assistController = null
-let assistRunId = 0
 
 const filteredDocuments = computed(() => {
   const query = searchQuery.value.trim().toLowerCase()
@@ -113,7 +142,6 @@ const selectedNumber = computed(() => {
 const characterCount = computed(() => Array.from(draft.content || '').length)
 const lineCount = computed(() => (draft.content ? draft.content.split('\n').length : 1))
 const pageCount = computed(() => Math.max(1, Math.ceil(characterCount.value / 1200)))
-const currentAction = computed(() => actionMeta[assist.action])
 const saveState = computed(() => {
   if (saving.value) return { text: '正在写入档案', cls: 'saving' }
   if (dirty.value) return { text: '有未保存修改', cls: 'dirty' }
@@ -178,17 +206,12 @@ function applyDocument(doc) {
   })
   dirty.value = false
   lastSavedAt.value = doc.updated_at || null
-  assist.output = ''
-  assist.error = ''
-  assist.model = ''
-  assist.stopped = false
-  assist.selectionStart = 0
-  assist.selectionEnd = 0
-  assist.selectionText = ''
+  // 切文档：连「用户点过 ×」的意图一起复位，否则新文档里第一次选择会被吞掉
+  resetDocSelection()
   selection.start = 0
   selection.end = 0
   selection.text = ''
-  editVersion += 1
+  draftVersion.value += 1
   clearDeleteArm()
   clearReplaceWholeArm()
   nextTick(() => {
@@ -203,8 +226,7 @@ function resetEditor() {
   Object.assign(draft, { title: '', content: '', format: 'markdown' })
   dirty.value = false
   lastSavedAt.value = null
-  assist.output = ''
-  assist.error = ''
+  resetDocSelection()
 }
 
 async function refreshStats() {
@@ -267,7 +289,7 @@ function queueSave() {
 function markDirty() {
   if (!selectedId.value) return
   dirty.value = true
-  editVersion += 1
+  draftVersion.value += 1
   clearDeleteArm()
   queueSave()
 }
@@ -285,7 +307,7 @@ async function saveCurrent({ silent = false, keepalive = false } = {}) {
   }
 
   const docId = selectedId.value
-  const version = editVersion
+  const version = draftVersion.value
   const payload = {
     title: draft.title.trim() || '无标题文档',
     content: draft.content,
@@ -303,7 +325,7 @@ async function saveCurrent({ silent = false, keepalive = false } = {}) {
       if (selectedId.value === docId) {
         activeDoc.value = data.document
         lastSavedAt.value = data.document.updated_at
-        if (version === editVersion) {
+        if (version === draftVersion.value) {
           dirty.value = false
           draft.title = data.document.title || ''
           if (!silent) ui.showToast('文档已保存')
@@ -349,24 +371,95 @@ function captureSelection() {
   selection.text = draft.content.slice(selection.start, selection.end)
 }
 
+/**
+ * 编辑器 mouseup / keyup 时钉住选区（设计 §7.6）。
+ *
+ * 瞬时选区只在「选完立刻发」时有用——用户点进输入框后 textarea 的
+ * `selectionStart` 就归零了，多轮对话必须靠 `pinned`。
+ *
+ * @returns {void}
+ */
+function pinCurrentSelection() {
+  captureSelection()
+  if (selection.end <= selection.start) return
+  pinSelectionAt(selection.start, selection.end, draft.content, {
+    draftVersion: draftVersion.value,
+  })
+}
+
+/**
+ * 彻底清除选区：钉住的那份 + 瞬时的那份 + 编辑器里的高亮。
+ *
+ * 只清 `pinned` 不够——textarea 里还留着高亮，下一次 blur/keyup 会把瞬时选区
+ * 重新兜底上来，用户会觉得「点 × 没生效」。所以这里做三件事：
+ *
+ * 1. `clearPinnedSelection()` 把 `useDocSelection` 的 `dismissed` 置为 true
+ *    （`current()` 从此不再回退瞬时选区，即使编辑器里文字仍是选中的）；
+ * 2. 清空宿主持有的瞬时选区快照；
+ * 3. 把 textarea 的原生选区折叠成光标，视觉上的高亮一并消失。
+ *
+ * @returns {void}
+ */
+function clearSelectionEverywhere() {
+  clearPinnedSelection()
+  selection.start = 0
+  selection.end = 0
+  selection.text = ''
+  const element = contentInput.value
+  if (element && typeof element.setSelectionRange === 'function') {
+    const caret = Number(element.selectionEnd) || 0
+    element.setSelectionRange(caret, caret)
+  }
+}
+
 function focusEditor(position) {
   nextTick(() => {
     const element = contentInput.value
     if (!element) return
     element.focus()
-    const caret = Math.max(0, Math.min(Number(position || 0), draft.content.length))
-    element.setSelectionRange(caret, caret)
+    // 传 null / undefined 表示「只聚焦、不动光标」（例如撤销回滚后保持原位置）
+    if (position !== null && position !== undefined) {
+      const caret = Math.max(0, Math.min(Number(position) || 0, draft.content.length))
+      element.setSelectionRange(caret, caret)
+    }
     captureSelection()
     resizeEditor()
   })
 }
 
-function applyContent(nextContent, caret) {
-  draft.content = nextContent
-  markDirty()
+/**
+ * 覆盖正文。
+ *
+ * `fromAgent` 为 true 时走 Agent 应用的专用顺序（**顺序错了下一轮会带旧坐标**）：
+ * 「记录撤销快照 → 覆盖正文 → 重映射选区 → `draftVersion` 自增」。
+ *
+ * @param {string} nextContent 新正文
+ * @param {number|null} caret 光标位置
+ * @param {{fromAgent?: boolean}} [options] 选项
+ * @returns {void}
+ */
+function applyContent(nextContent, caret, { fromAgent = false } = {}) {
+  const before = draft.content
+  let nextCaret = caret
+  if (fromAgent) {
+    undo.capture({ docId: selectedId.value, before, after: nextContent })
+    draft.content = nextContent
+    const applied = lastAppliedProposal
+    if (applied) {
+      const remapped = remapSelectionOnApply(applied.blocks, before, nextContent, applied.mode)
+      if (remapped) nextCaret = remapped.end
+      else ui.showToast('文档已大幅改动，选区已清除')
+    } else {
+      clearPinnedSelection()
+    }
+    markDirty()
+  } else {
+    draft.content = nextContent
+    markDirty()
+  }
   nextTick(() => {
     resizeEditor()
-    focusEditor(caret)
+    focusEditor(nextCaret)
   })
 }
 
@@ -378,6 +471,7 @@ function clearDeleteArm() {
 
 function clearReplaceWholeArm() {
   if (replaceWholeTimer.value) clearTimeout(replaceWholeTimer.value)
+  if (batchPolling.value) clearInterval(batchPolling.value)
   replaceWholeTimer.value = null
   replaceWholeArmed.value = false
 }
@@ -409,13 +503,119 @@ async function removeCurrentDocument() {
 async function exportCurrentDocument() {
   if (!selectedId.value) return
   if (!(await flushSave())) return
+  const format = exportFormat.value || 'markdown'
   const anchor = window.document.createElement('a')
-  anchor.href = `/api/docs/${encodeURIComponent(selectedId.value)}/export`
+  anchor.href = `/api/docs/${encodeURIComponent(selectedId.value)}/export?target_format=${encodeURIComponent(format)}`
   anchor.download = ''
   window.document.body.appendChild(anchor)
   anchor.click()
   anchor.remove()
-  ui.showToast(draft.format === 'markdown' ? '已导出 Markdown' : '已导出纯文本')
+  const label = { markdown: 'Markdown', text: '纯文本', html: 'HTML' }[format] || 'Markdown'
+  ui.showToast(`已导出 ${label}`)
+}
+
+function toggleExportMenu() {
+  exportMenuOpen.value = !exportMenuOpen.value
+}
+
+function chooseExportFormat(format) {
+  exportFormat.value = format
+  exportMenuOpen.value = false
+  exportCurrentDocument()
+}
+
+async function convertCurrentDocument() {
+  if (!selectedId.value) return
+  if (!(await flushSave())) return
+  converting.value = true
+  try {
+    const data = await api(`/api/docs/${encodeURIComponent(selectedId.value)}/convert`, {
+      method: 'POST',
+      body: JSON.stringify({ target_format: convertFormat.value }),
+    })
+    ui.showToast('转换任务已提交')
+    if (data.batch_id) {
+      batchId.value = data.batch_id
+      batchOpen.value = true
+      await pollBatch(data.batch_id)
+    }
+  } catch (err) {
+    ui.showToast('转换失败：' + err.message)
+  } finally {
+    converting.value = false
+  }
+}
+
+function toggleBatchSelection(docId) {
+  const index = batchSelected.value.indexOf(docId)
+  if (index >= 0) batchSelected.value.splice(index, 1)
+  else batchSelected.value.push(docId)
+}
+
+async function submitBatch() {
+  if (!batchSelected.value.length) {
+    ui.showToast('请至少选择一篇文档')
+    return
+  }
+  batchSubmitting.value = true
+  batchError.value = ''
+  try {
+    const data = await api('/api/docs/batch', {
+      method: 'POST',
+      body: JSON.stringify({ doc_ids: batchSelected.value, action: 'convert', target_format: batchFormat.value }),
+    })
+    batchId.value = data.batch_id
+    batchTasks.value = data.tasks || []
+    batchSummary.value = data.summary || null
+    ui.showToast(`已提交 ${(data.tasks || []).length} 篇文档的批处理`)
+    await pollBatch(data.batch_id)
+  } catch (err) {
+    batchError.value = err.message
+    ui.showToast('批处理提交失败：' + err.message)
+  } finally {
+    batchSubmitting.value = false
+  }
+}
+
+async function pollBatch(id) {
+  if (batchPolling.value) clearInterval(batchPolling.value)
+  const tick = async () => {
+    try {
+      const data = await api(`/api/docs/batches/${encodeURIComponent(id)}`)
+      batchTasks.value = data.tasks || []
+      batchSummary.value = data.summary || null
+      const running = batchSummary.value && (batchSummary.value.pending > 0 || batchSummary.value.running > 0)
+      if (!running && batchSummary.value) {
+        if (batchPolling.value) { clearInterval(batchPolling.value); batchPolling.value = null }
+      }
+    } catch {
+      if (batchPolling.value) { clearInterval(batchPolling.value); batchPolling.value = null }
+    }
+  }
+  batchPolling.value = setInterval(tick, 1500)
+  tick()
+}
+
+async function retryBatch() {
+  if (!batchId.value) return
+  try {
+    await api(`/api/docs/batches/${encodeURIComponent(batchId.value)}/run`, { method: 'POST' })
+    ui.showToast('已重新调度失败任务')
+    await pollBatch(batchId.value)
+  } catch (err) {
+    ui.showToast('重试失败：' + err.message)
+  }
+}
+
+async function deleteBatchArtifacts() {
+  if (!batchId.value) return
+  try {
+    const data = await api(`/api/docs/batches/${encodeURIComponent(batchId.value)}/artifacts`, { method: 'DELETE' })
+    ui.showToast(`已删除 ${data.count || 0} 个转换产物`)
+    await loadDocuments()
+  } catch (err) {
+    ui.showToast('删除产物失败：' + err.message)
+  }
 }
 
 async function loadSources() {
@@ -489,147 +689,152 @@ async function createDocument() {
   }
 }
 
-function setAction(action) {
-  assist.action = action
-  assist.error = ''
-  if (action !== 'ask') assist.instruction = assist.instruction.trim()
-}
-
-async function runAssist(action = assist.action) {
-  if (!selectedId.value) {
-    ui.showToast('请先新建或打开一篇文档')
-    return
-  }
-  if (!draft.content.trim()) {
-    ui.showToast('文档还是空的，请先写一点内容')
-    return
-  }
-  if (assist.running) stopAssist()
-  if (action === 'ask' && !assist.instruction.trim()) {
-    ui.showToast('请先输入要问文档的问题')
-    return
-  }
-
-  selectAction(action)
-  captureSelection()
-  const sourceContent = draft.content
-  const initialSelection = selection.text.trim() ? { ...selection } : null
-  assist.sourceContent = sourceContent
-  assist.selectionStart = initialSelection?.start || 0
-  assist.selectionEnd = initialSelection?.end || 0
-  assist.selectionText = initialSelection?.text || ''
-  const runId = ++assistRunId
-  assist.output = ''
-  assist.model = ''
-  assist.error = ''
-  assist.stopped = false
-  assist.running = true
-  assist.requestedAt = new Date().toISOString()
-
-  const controller = new AbortController()
-  assistController = controller
-  const payload = {
-    action,
-    instruction: assist.instruction.trim(),
-    content: sourceContent,
-    selection: action === 'polish' ? (initialSelection?.text || '') : '',
-  }
-
+/**
+ * 把 Agent 写回后的正文拉回来并落进编辑器。
+ *
+ * 为什么重新 `GET` 而不是本地套用 diff：`new_content` 可能上百 KB，塞进 SSE 会撑爆
+ * 事件帧；`GET /api/docs/{id}` 是既有契约，也是唯一真相源（设计 §5.2）。
+ *
+ * @param {object} proposal 刚被确认的提案
+ * @returns {Promise<void>}
+ */
+async function onAgentApplyDiff(proposal) {
+  if (!selectedId.value) return
+  const docId = selectedId.value
   try {
-    await streamSSE(
-      `/api/docs/${encodeURIComponent(selectedId.value)}/assist/stream`,
-      payload,
-      (event) => {
-        if (runId !== assistRunId) return
-        if (event.meta) assist.model = event.meta.model || ''
-        if (typeof event.delta === 'string') assist.output += event.delta
-        if (event.error) assist.error = event.error.message || '模型调用失败'
-      },
-      { signal: controller.signal },
-    )
-  } catch (error) {
-    if (runId !== assistRunId) return
-    if (error?.name === 'AbortError' || controller.signal.aborted) {
-      assist.stopped = true
-    } else {
-      assist.error = error?.message || '生成失败，请重试'
+    const data = await api(`/api/docs/${encodeURIComponent(docId)}`)
+    if (selectedId.value !== docId) return
+    const doc = data.document || {}
+    const nextContent = typeof doc.content === 'string' ? doc.content : ''
+    if (nextContent === draft.content) {
+      ui.showToast('没有检测到正文变化，修改可能没有写入')
+      return
     }
+    lastAppliedProposal = proposal || null
+    applyContent(nextContent, null, { fromAgent: true })
+    replaceSummary(doc)
+    activeDoc.value = doc
+    lastSavedAt.value = doc.updated_at || lastSavedAt.value
+    dirty.value = false
+    ui.showToast('已应用 AI 修改，10 秒内可撤销')
+  } catch (error) {
+    ui.showToast('读取正文失败：' + error.message)
   } finally {
-    if (runId !== assistRunId) return
-    if (assistController === controller) assistController = null
-    assist.running = false
+    lastAppliedProposal = null
   }
 }
 
-function selectAction(action) {
-  assist.action = action
+/**
+ * 撤销条：回到应用前的正文。
+ *
+ * 用户在中间手改过（`draft.content !== snapshot.after`）时二次确认，
+ * 确认后**连手动修改一起丢弃**（设计 §7.4 / §13-4）。
+ *
+ * @returns {void}
+ */
+function onAgentUndo() {
+  const snapshot = undo.peek()
+  if (!snapshot) return
+  if (draft.content !== snapshot.after) {
+    const confirmed = window.confirm('正文已被手动修改，撤销会一并丢弃这些修改。确定撤销？')
+    if (!confirmed) return
+  }
+  const taken = undo.take()
+  if (!taken) return
+  clearSelectionEverywhere()
+  applyContent(taken.before, null)
+  ui.showToast('已撤销 AI 修改')
 }
 
-function stopAssist() {
-  if (!assist.running) return
-  assistController?.abort()
-  assist.stopped = true
+/**
+ * 打开覆盖编辑区的对比层。
+ *
+ * @param {object} proposal 提案
+ * @returns {void}
+ */
+function openDiffOverlay(proposal) {
+  if (!proposal) return
+  overlayProposal.value = proposal
+  overlayOpen.value = true
 }
 
-function insertAssistOutput() {
-  if (!assist.output.trim()) return
-  const caret = contentInput.value?.selectionStart ?? selection.start
-  const next = draft.content.slice(0, caret) + assist.output + draft.content.slice(caret)
-  applyContent(next, caret + assist.output.length)
-  ui.showToast('已插入光标位置')
+/**
+ * 对比层：确认应用。真正的 `/decision` 请求在面板里发，写完再回传 `apply-diff`。
+ *
+ * @returns {Promise<void>}
+ */
+async function onOverlayConfirm() {
+  overlayOpen.value = false
+  if (agentPanel.value) await agentPanel.value.confirmApply()
 }
 
-function replaceAssistSelection() {
-  if (!assist.output.trim()) return
-  if (draft.content !== assist.sourceContent) {
-    ui.showToast('正文在生成期间已变化，请复制结果或重新生成')
-    return
-  }
-  if (!assist.selectionText || assist.selectionEnd <= assist.selectionStart) {
-    ui.showToast('生成前没有选中文本，请改为插入或替换全文')
-    return
-  }
-  const next =
-    draft.content.slice(0, assist.selectionStart) +
-    assist.output +
-    draft.content.slice(assist.selectionEnd)
-  applyContent(next, assist.selectionStart + assist.output.length)
-  ui.showToast('已替换生成前的选区')
+/**
+ * 对比层：拒绝。让 agent 追问方向，不自动重试同一个改法（设计 §5.3）。
+ *
+ * @returns {Promise<void>}
+ */
+async function onOverlayReject() {
+  overlayOpen.value = false
+  if (agentPanel.value) await agentPanel.value.rejectApply()
 }
 
-function replaceAssistWhole() {
-  if (!assist.output.trim()) return
-  if (draft.content !== assist.sourceContent) {
-    ui.showToast('正文在生成期间已变化，请复制结果或重新生成')
-    return
-  }
-  if (!replaceWholeArmed.value) {
-    replaceWholeArmed.value = true
-    replaceWholeTimer.value = setTimeout(clearReplaceWholeArm, 3200)
-    return
-  }
-  clearReplaceWholeArm()
-  applyContent(assist.output, assist.output.length)
-  ui.showToast('已用生成结果替换全文')
+/**
+ * 对比层：重新生成。
+ *
+ * @returns {Promise<void>}
+ */
+async function onOverlayRegenerate() {
+  overlayOpen.value = false
+  if (agentPanel.value) await agentPanel.value.regenerate()
 }
 
-async function copyAssistOutput() {
-  if (!assist.output) return
-  try {
-    await navigator.clipboard.writeText(assist.output)
-    ui.showToast('已复制生成结果')
-  } catch {
-    const fallback = window.document.createElement('textarea')
-    fallback.value = assist.output
-    fallback.style.position = 'fixed'
-    fallback.style.left = '-9999px'
-    window.document.body.appendChild(fallback)
-    fallback.select()
-    const copied = window.document.execCommand('copy')
-    fallback.remove()
-    ui.showToast(copied ? '已复制生成结果' : '复制失败，请手动选择')
-  }
+/**
+ * 对比层是否过期：提案的 base 版本 ≠ 当前正文版本（设计 §7.5）。
+ * 比对只在前端做——后端不知道用户此刻的编辑器状态。
+ */
+const overlayStale = computed(() => {
+  const proposal = overlayProposal.value
+  if (!proposal) return false
+  return (Number(proposal.base_draft_version) || 0) !== draftVersion.value
+})
+
+/**
+ * 产物卡点击：M1 只提示不跳转，保持其它工作区零改动。
+ *
+ * @param {{kind: string, id: string}} payload 产物
+ * @returns {void}
+ */
+function onAgentOpenArtifact(payload = {}) {
+  const labels = { note: '笔记', todo: '待办', knowledge: '知识库资料' }
+  const label = labels[payload.kind] || '产物'
+  ui.showToast(payload.id ? `已生成${label}，可去对应工作区查看` : `已生成${label}`)
 }
+
+/**
+ * 拒绝提案后的提示（agent 会追问方向，不自动重试，设计 §5.3）。
+ *
+ * @returns {void}
+ */
+function onAgentRejectDiff() {
+  ui.showToast('已拒绝这次修改，可以告诉我换个方向')
+}
+
+/**
+ * 重新生成提案后的提示。
+ *
+ * @returns {void}
+ */
+function onAgentRegenerate() {
+  ui.showToast('已基于当前正文重新生成')
+}
+
+// 切文档：选区钉住、撤销槽位、对比层全部作废（设计 §7.4 / §7.6）
+watch(selectedId, () => {
+  clearPinnedSelection()
+  undo.clear()
+  overlayOpen.value = false
+  overlayProposal.value = null
+})
 
 function isTypingTarget(target) {
   return target instanceof HTMLElement &&
@@ -648,14 +853,10 @@ function onKeydown(event) {
     saveCurrent()
     return
   }
-  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-    event.preventDefault()
-    runAssist(assist.action)
-    return
-  }
+  // Ctrl+Enter 由 AgentPanel 自己处理（它知道输入框有没有内容），这里不再拦截
   if (event.altKey && ['1', '2', '3'].includes(event.key)) {
     event.preventDefault()
-    mobilePane.value = ['library', 'editor', 'assist'][Number(event.key) - 1]
+    mobilePane.value = ['library', 'editor', 'panel'][Number(event.key) - 1]
     return
   }
   if (event.key === '/' && !isTypingTarget(event.target)) {
@@ -676,7 +877,6 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  assistController?.abort()
   if (saveTimer) clearTimeout(saveTimer)
   if (deleteArmedTimer.value) clearTimeout(deleteArmedTimer.value)
   if (replaceWholeTimer.value) clearTimeout(replaceWholeTimer.value)
@@ -705,8 +905,22 @@ onBeforeUnmount(() => {
         <button class="docs-icon-btn" type="button" title="保存 (Ctrl+S)" :disabled="!activeDoc || saving" @click="saveCurrent()">
           <Save :size="16" />
         </button>
-        <button class="docs-icon-btn" type="button" title="导出文档" :disabled="!activeDoc" @click="exportCurrentDocument">
-          <Download :size="16" />
+        <div class="docs-export-wrap">
+          <button class="docs-icon-btn" type="button" title="导出文档" :disabled="!activeDoc" @click="toggleExportMenu">
+            <Download :size="16" />
+          </button>
+          <div v-if="exportMenuOpen" class="docs-export-menu">
+            <button type="button" @click="chooseExportFormat('markdown')">Markdown <small>.md</small></button>
+            <button type="button" @click="chooseExportFormat('text')">纯文本 <small>.txt</small></button>
+            <button type="button" @click="chooseExportFormat('html')">HTML <small>.html</small></button>
+          </div>
+        </div>
+        <button class="docs-icon-btn" type="button" title="转换文档" :disabled="!activeDoc || converting" @click="convertCurrentDocument">
+          <LoaderCircle v-if="converting" class="spin" :size="16" />
+          <Layers v-else :size="16" />
+        </button>
+        <button class="docs-icon-btn" type="button" title="批量转换" @click="batchOpen = !batchOpen">
+          <Play :size="16" />
         </button>
         <button class="docs-icon-btn danger" :class="{ armed: deleteArmed }" type="button" :disabled="!activeDoc" :title="deleteArmed ? '再次点击确认删除' : '删除文档'" @click="removeCurrentDocument">
           <Trash2 :size="16" />
@@ -722,12 +936,12 @@ onBeforeUnmount(() => {
       <button type="button" :class="{ active: mobilePane === 'editor' }" @click="mobilePane = 'editor'">
         <span>02</span>编辑
       </button>
-      <button type="button" :class="{ active: mobilePane === 'assist' }" @click="mobilePane = 'assist'">
+      <button type="button" :class="{ active: mobilePane === 'panel' }" @click="mobilePane = 'panel'">
         <span>03</span>AI
       </button>
     </nav>
 
-    <div class="docs-body">
+    <div class="docs-body" :style="splitStyle">
       <aside class="docs-register">
         <div class="docs-pane-head">
           <div>
@@ -791,6 +1005,62 @@ onBeforeUnmount(() => {
         </div>
       </aside>
 
+      <aside v-if="batchOpen" class="docs-batch-panel">
+        <div class="docs-batch-head">
+          <div><span class="docs-kicker">BATCH CONVERT</span><h3>批量转换</h3></div>
+          <button class="docs-icon-btn" type="button" @click="batchOpen = false"><X :size="15" /></button>
+        </div>
+        <div class="docs-batch-controls">
+          <label>
+            <span>目标格式</span>
+            <AppSelect v-model="batchFormat" :options="batchFormatOptions" aria-label="输出格式" />
+          </label>
+          <div class="docs-batch-select-all">
+            <label><input type="checkbox" :checked="batchSelected.length === documents.length && documents.length > 0" @change="batchSelected = batchSelected.length === documents.length ? [] : documents.map((d) => d.id)" /> 全选</label>
+            <span>{{ batchSelected.length }}/{{ documents.length }}</span>
+          </div>
+        </div>
+        <div class="docs-batch-list">
+          <label v-for="entry in documents" :key="entry.id" class="docs-batch-item">
+            <input type="checkbox" :checked="batchSelected.includes(entry.id)" @change="toggleBatchSelection(entry.id)" />
+            <span class="docs-batch-title">{{ entry.title || '无标题文档' }}</span>
+            <small>{{ formatNumber(entry.characters) }} 字</small>
+          </label>
+        </div>
+        <div v-if="batchError" class="docs-inline-error">{{ batchError }}</div>
+        <div v-if="batchSummary" class="docs-batch-summary">
+          <span>成功 {{ batchSummary.succeeded }}</span><span>失败 {{ batchSummary.failed }}</span>
+          <span>进行中 {{ batchSummary.running }}</span><span>进度 {{ Math.round((batchSummary.progress || 0) * 100) }}%</span>
+        </div>
+        <div v-if="batchTasks.length" class="docs-batch-tasks">
+          <div v-for="task in batchTasks" :key="task.id" class="docs-batch-task">
+            <span :class="'docs-task-' + task.status"></span>
+            <span>{{ task.status }}</span>
+            <small>{{ task.progress ? Math.round(task.progress * 100) + '%' : '' }}</small>
+            <small v-if="task.error">{{ task.error }}</small>
+          </div>
+        </div>
+        <div class="docs-batch-actions">
+          <button type="button" class="primary" :disabled="batchSubmitting || !batchSelected.length" @click="submitBatch">
+            <LoaderCircle v-if="batchSubmitting" class="spin" :size="13" />
+            <Play v-else :size="13" />
+            {{ batchSubmitting ? '提交中' : '开始转换' }}
+          </button>
+          <button v-if="batchId" type="button" @click="retryBatch"><RotateCcw :size="13" />重试失败</button>
+          <button v-if="batchId" type="button" class="danger" @click="deleteBatchArtifacts"><Trash2 :size="13" />删除产物</button>
+        </div>
+      </aside>
+
+      <button
+        class="split-grip"
+        type="button"
+        aria-label="拖动调整左栏宽度"
+        @pointerdown="startSplitDrag('left', $event)"
+        @dblclick="resetSplit()"
+        @keydown.left.prevent="nudgeSplit('left', -16)"
+        @keydown.right.prevent="nudgeSplit('left', 16)"
+      ><span></span></button>
+
       <main class="docs-editor-pane">
         <div v-if="documentLoading" class="docs-editor-loading">
           <LoaderCircle class="spin" :size="20" />
@@ -843,8 +1113,8 @@ onBeforeUnmount(() => {
                 aria-label="文档正文"
                 @input="markDirty(); resizeEditor()"
                 @select="captureSelection"
-                @keyup="captureSelection"
-                @mouseup="captureSelection"
+                @keyup="pinCurrentSelection"
+                @mouseup="pinCurrentSelection"
                 @blur="captureSelection"
               ></textarea>
 
@@ -879,117 +1149,47 @@ onBeforeUnmount(() => {
             <button type="button" @click="openCreate('knowledge')"><Library :size="15" />从知识库取材</button>
           </div>
         </div>
+
+        <!-- Agent 对比层：position:absolute 覆盖整个编辑区，关闭即卸载，正文一字未动 -->
+        <DiffOverlay
+          :open="overlayOpen"
+          :blocks="overlayProposal ? overlayProposal.blocks : []"
+          :stats="overlayProposal ? overlayProposal.stats : {}"
+          :mode="overlayProposal ? overlayProposal.mode : 'blocks'"
+          :stale="overlayStale"
+          @confirm="onOverlayConfirm"
+          @reject="onOverlayReject"
+          @regenerate="onOverlayRegenerate"
+          @close="overlayOpen = false"
+        />
       </main>
-      <aside class="docs-assist-rail">
-        <div class="docs-assist-head">
-          <div>
-            <span class="docs-kicker">CO-WRITING CONSOLE</span>
-            <h2>协作操作轨</h2>
-          </div>
-          <span class="docs-ai-live" :class="{ busy: assist.running }"><i></i>{{ assist.running ? 'STREAMING' : 'READY' }}</span>
-        </div>
 
-        <div class="docs-action-grid">
-          <button
-            v-for="(meta, key) in actionMeta"
-            :key="key"
-            type="button"
-            :class="{ active: assist.action === key }"
-            :disabled="!activeDoc"
-            @click="setAction(key)"
-          >
-            <span>{{ meta.index }}</span>
-            <strong>{{ meta.label }}</strong>
-            <small>{{ meta.short }}</small>
-          </button>
-        </div>
+      <button
+        class="split-grip"
+        type="button"
+        aria-label="拖动调整右栏宽度"
+        @pointerdown="startSplitDrag('right', $event)"
+        @dblclick="resetSplit()"
+        @keydown.left.prevent="nudgeSplit('right', 16)"
+        @keydown.right.prevent="nudgeSplit('right', -16)"
+      ><span></span></button>
 
-        <div class="docs-assist-brief">
-          <div class="docs-brief-label">
-            <Sparkles :size="13" />
-            <span>{{ currentAction.label }}任务</span>
-            <small>{{ currentAction.index }}</small>
-          </div>
-          <p>{{ currentAction.instruction }}</p>
-
-          <label v-if="assist.action === 'ask'" class="docs-instruction">
-            <span>要问文档的问题 <b>必填</b></span>
-            <textarea v-model="assist.instruction" rows="3" maxlength="4000" placeholder="例如：这份方案最关键的三个风险是什么？"></textarea>
-          </label>
-          <label v-else-if="assist.action === 'continue'" class="docs-instruction">
-            <span>续写方向 <b>可选</b></span>
-            <textarea v-model="assist.instruction" rows="2" maxlength="4000" placeholder="例如：继续写到下一阶段，但不要给出最终结论。"></textarea>
-          </label>
-          <label v-else-if="assist.action === 'polish'" class="docs-instruction">
-            <span>润色要求 <b>可选</b></span>
-            <textarea v-model="assist.instruction" rows="2" maxlength="4000" placeholder="例如：更克制，删掉重复表达。"></textarea>
-            <small class="docs-selection-hint">
-              <template v-if="selection.text">{{ selection.text.length }} 字选区将被优先润色</template>
-              <template v-else>未选中文本时，将润色当前全文</template>
-            </small>
-          </label>
-          <div v-else class="docs-summary-brief">
-            <span>输出结构</span>
-            <div><b>01</b>一句话结论</div>
-            <div><b>02</b>3–6 个要点</div>
-            <div><b>03</b>待确认问题</div>
-          </div>
-        </div>
-
-        <div class="docs-assist-output">
-          <div class="docs-output-head">
-            <span><MessageSquareText :size="13" />生成结果</span>
-            <span v-if="assist.model" class="docs-model-name">{{ assist.model }}</span>
-            <span v-else class="docs-model-name">DRAFT-AWARE</span>
-          </div>
-
-          <div v-if="assist.running && !assist.output" class="docs-thinking">
-            <span><i></i><i></i><i></i></span>
-            <strong>正在读取正文并组织结果</strong>
-            <small>当前未落盘内容也会一并送入模型</small>
-          </div>
-          <div v-else-if="assist.output" class="docs-output-body">
-            <pre>{{ assist.output }}</pre>
-            <span v-if="assist.running" class="docs-cursor"></span>
-          </div>
-          <div v-else-if="assist.error" class="docs-output-error">
-            <strong>生成中断</strong>
-            <p>{{ assist.error }}</p>
-            <button type="button" @click="runAssist(assist.action)">重试</button>
-          </div>
-          <div v-else class="docs-output-empty">
-            <Sparkles :size="20" />
-            <strong>选择一项协作动作</strong>
-            <p>总结、问答、续写或润色。结果会停在操作台，由你决定是否写回正文。</p>
-          </div>
-
-          <div v-if="assist.stopped && !assist.running" class="docs-stopped-note">已停止接收新的生成内容</div>
-        </div>
-
-        <div class="docs-assist-actions">
-          <button v-if="assist.running" class="docs-run stop" type="button" @click="stopAssist">
-            <CircleStop :size="15" />停止生成
-          </button>
-          <button v-else class="docs-run" type="button" :disabled="!activeDoc" @click="runAssist(assist.action)">
-            <Sparkles :size="15" />执行 {{ currentAction.label }}
-            <kbd>Ctrl ↵</kbd>
-          </button>
-
-          <div v-if="assist.output && !assist.running" class="docs-output-actions">
-            <button type="button" @click="insertAssistOutput"><Plus :size="12" />插入光标</button>
-            <button type="button" :disabled="!assist.selectionText" @click="replaceAssistSelection"><Check :size="12" />替换选区</button>
-            <button type="button" :class="{ armed: replaceWholeArmed }" @click="replaceAssistWhole"><RotateCcw :size="12" />{{ replaceWholeArmed ? '再次确认' : '替换全文' }}</button>
-            <button type="button" @click="copyAssistOutput"><Copy :size="12" />复制</button>
-            <button type="button" @click="runAssist(assist.action)"><RotateCcw :size="12" />重试</button>
-          </div>
-        </div>
-
-        <footer class="docs-assist-foot">
-          <span>{{ activeSourceLabel }}</span>
-          <span>{{ formatNumber(stats.sources) }} 次取材</span>
-          <span>Alt+3 打开</span>
-        </footer>
-      </aside>
+      <AgentPanel
+        ref="agentPanel"
+        :doc-id="selectedId"
+        :doc-title="draft.title"
+        :content="draft.content"
+        :draft-version="draftVersion"
+        :selection="panelSelection"
+        :undo-state="undoState"
+        @open-diff="openDiffOverlay"
+        @clear-selection="clearSelectionEverywhere"
+        @apply-diff="onAgentApplyDiff"
+        @reject-diff="onAgentRejectDiff"
+        @regenerate="onAgentRegenerate"
+        @open-artifact="onAgentOpenArtifact"
+        @undo="onAgentUndo"
+      />
     </div>
 
     <div v-if="createOpen" class="docs-modal-layer" @click.self="createOpen = false">
@@ -1072,7 +1272,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   background:
     radial-gradient(circle at 72% 18%, rgba(91, 141, 239, 0.045), transparent 28%),
-    #151616;
+    var(--panel);
 }
 
 .docs-topbar {
@@ -1088,8 +1288,8 @@ onBeforeUnmount(() => {
   z-index: 4;
 }
 .docs-back {
-  width: 31px;
-  height: 31px;
+  width: 32px;
+  height: 32px;
   flex: none;
   display: grid;
   place-items: center;
@@ -1103,7 +1303,7 @@ onBeforeUnmount(() => {
 .docs-eyebrow,
 .docs-kicker {
   color: var(--faint);
-  font: 9px/1.3 Consolas, "Courier New", monospace;
+  font: 10px/1.3 Consolas, "Courier New", monospace;
   letter-spacing: 0.13em;
   text-transform: uppercase;
 }
@@ -1145,8 +1345,8 @@ onBeforeUnmount(() => {
 .docs-save-state.saving i { background: var(--warn); animation: docs-pulse 1s infinite; }
 .docs-save-state.dirty i { background: var(--warn); }
 .docs-icon-btn {
-  min-width: 31px;
-  height: 31px;
+  min-width: 32px;
+  height: 32px;
   padding: 0 8px;
   display: inline-flex;
   align-items: center;
@@ -1159,34 +1359,32 @@ onBeforeUnmount(() => {
   font-size: 10px;
   transition: background var(--t-fast), color var(--t-fast), border-color var(--t-fast);
 }
-.docs-icon-btn:hover:not(:disabled) { background: var(--surface); color: var(--text); border-color: #474747; }
+.docs-icon-btn:hover:not(:disabled) { background: var(--surface); color: var(--text); border-color: var(--border); }
 .docs-icon-btn:disabled { opacity: 0.35; cursor: default; }
 .docs-icon-btn.danger:hover:not(:disabled),
-.docs-icon-btn.danger.armed { border-color: rgba(239, 68, 68, 0.6); color: #ff7777; background: rgba(239, 68, 68, 0.09); }
+.docs-icon-btn.danger.armed { border-color: rgba(239, 68, 68, 0.6); color: var(--danger); background: rgba(239, 68, 68, 0.09); }
 .docs-mobile-nav { display: none; }
 
 .docs-body {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 246px minmax(0, 1fr) 312px;
-  gap: 10px;
+  grid-template-columns: var(--split-l, 248px) 10px minmax(0, 1fr) 10px var(--split-r, 320px);
+  gap: 0;
   padding: 10px 12px calc(var(--dock-h) + 12px);
   overflow: hidden;
 }
 
 .docs-register,
-.docs-editor-pane,
-.docs-assist-rail {
+.docs-editor-pane {
   min-width: 0;
   min-height: 0;
   border: 1px solid var(--border-soft);
   background: var(--panel);
   overflow: hidden;
 }
-.docs-register { display: flex; flex-direction: column; border-radius: 6px; }
-.docs-pane-head,
-.docs-assist-head {
+.docs-register { display: flex; flex-direction: column; border-radius: var(--r-lg); box-shadow: var(--hi-edge), var(--elev-1); }
+.docs-pane-head {
   flex: none;
   min-height: 63px;
   padding: 13px 13px 11px;
@@ -1196,11 +1394,10 @@ onBeforeUnmount(() => {
   gap: 8px;
   border-bottom: 1px solid var(--border-soft);
 }
-.docs-pane-head h2,
-.docs-assist-head h2 { margin: 3px 0 0; font-size: 14px; font-weight: 650; line-height: 1.2; }
+.docs-pane-head h2 { margin: 3px 0 0; font-size: 14px; font-weight: 650; line-height: 1.2; }
 .docs-new-btn {
-  width: 30px;
-  height: 30px;
+  width: 36px;
+  height: 36px;
   display: grid;
   place-items: center;
   border: 1px solid var(--border);
@@ -1209,7 +1406,7 @@ onBeforeUnmount(() => {
   background: var(--accent-soft);
   transition: background var(--t-fast), border-color var(--t-fast);
 }
-.docs-new-btn:hover { background: rgba(16, 163, 127, 0.22); border-color: var(--accent); }
+.docs-new-btn:hover { background: rgba(55, 179, 148, 0.22); border-color: var(--accent); }
 .docs-search,
 .docs-source-search {
   flex: none;
@@ -1221,22 +1418,21 @@ onBeforeUnmount(() => {
   padding: 0 9px;
   border: 1px solid var(--border-soft);
   border-radius: 4px;
-  background: #191a1a;
+  background: var(--bg);
   color: var(--faint);
 }
 .docs-search:focus-within,
-.docs-source-search:focus-within { border-color: #45675d; color: var(--accent); }
+.docs-source-search:focus-within { border-color: rgba(55, 179, 148, 0.35); color: var(--accent); }
 .docs-search input,
 .docs-source-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 11px; color: var(--text); }
 .docs-search input::placeholder,
 .docs-source-search input::placeholder { color: var(--faint); }
-.docs-search kbd,
-.docs-run kbd {
+.docs-search kbd {
   padding: 1px 4px;
   border: 1px solid var(--border);
   border-radius: 3px;
   color: var(--faint);
-  font: 9px/1.2 Consolas, "Courier New", monospace;
+  font: 10px/1.2 Consolas, "Courier New", monospace;
 }
 .docs-register-list { flex: 1; min-height: 0; overflow: auto; padding: 0 6px 8px; }
 .docs-entry {
@@ -1251,17 +1447,17 @@ onBeforeUnmount(() => {
   color: var(--muted);
   transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
 }
-.docs-entry:hover { background: #1c1d1d; color: var(--text); }
-.docs-entry.active { border-left-color: var(--accent); background: linear-gradient(90deg, rgba(16, 163, 127, 0.1), transparent 78%); color: var(--text); }
+.docs-entry:hover { background: var(--bg); color: var(--text); }
+.docs-entry.active { border-left-color: var(--accent); background: linear-gradient(90deg, rgba(55, 179, 148, 0.1), transparent 78%); color: var(--text); }
 .docs-entry-number { padding-top: 1px; color: var(--faint); font: 10px/1.4 Consolas, "Courier New", monospace; }
 .docs-entry.active .docs-entry-number { color: var(--accent); }
 .docs-entry-body { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .docs-entry-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .docs-entry-line strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
-.docs-entry-line small { color: var(--faint); font: 7px/1 Consolas, "Courier New", monospace; letter-spacing: 0.08em; }
+.docs-entry-line small { color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; letter-spacing: 0.08em; }
 .docs-entry.active .docs-entry-line small { color: var(--info); }
 .docs-entry-excerpt { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; color: var(--faint); font-size: 10px; line-height: 1.5; }
-.docs-entry-meta { display: flex; justify-content: space-between; gap: 5px; color: #595959; font: 8px/1.3 Consolas, "Courier New", monospace; }
+.docs-entry-meta { display: flex; justify-content: space-between; gap: 5px; color: var(--faint); font: 10px/1.3 Consolas, "Courier New", monospace; }
 .docs-list-state,
 .docs-source-state {
   display: flex;
@@ -1284,19 +1480,19 @@ onBeforeUnmount(() => {
 }
 .docs-list-empty strong { color: var(--muted); font-size: 12px; }
 .docs-list-empty span { max-width: 150px; font-size: 10px; line-height: 1.55; }
-.docs-list-empty button { margin-top: 4px; color: var(--accent); font-size: 10px; }
-.docs-register-foot { flex: none; padding: 10px; border-top: 1px solid var(--border-soft); background: #131414; }
-.docs-register-rule { display: flex; align-items: center; gap: 7px; margin-bottom: 8px; color: var(--faint); font: 8px/1 Consolas, "Courier New", monospace; letter-spacing: 0.1em; }
+.docs-list-empty button { margin-top: 4px; color: var(--accent); font-size: 11px; }
+.docs-register-foot { flex: none; padding: 10px; border-top: 1px solid var(--border-soft); background: var(--sidebar); }
+.docs-register-rule { display: flex; align-items: center; gap: 7px; margin-bottom: 8px; color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; letter-spacing: 0.1em; }
 .docs-register-rule i { flex: 1; height: 1px; background: var(--border-soft); }
 .docs-register-foot dl { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin: 0 0 9px; }
 .docs-register-foot dl div { padding: 5px 4px; border: 1px solid var(--border-soft); border-radius: 3px; text-align: center; }
-.docs-register-foot dt { color: var(--faint); font-size: 8px; }
+.docs-register-foot dt { color: var(--faint); font-size: 10px; }
 .docs-register-foot dd { margin: 2px 0 0; color: var(--muted); font: 10px/1.2 Consolas, "Courier New", monospace; }
 .docs-source-shortcuts { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
-.docs-source-shortcuts button { display: flex; align-items: center; justify-content: center; gap: 4px; min-height: 28px; border: 1px solid var(--border-soft); border-radius: 3px; color: var(--faint); font-size: 8px; }
-.docs-source-shortcuts button:hover { color: var(--accent); border-color: #3e5f56; background: var(--accent-soft); }
+.docs-source-shortcuts button { display: flex; align-items: center; justify-content: center; gap: 4px; min-height: 34px; border: 1px solid var(--border-soft); border-radius: 3px; color: var(--faint); font-size: 11px; }
+.docs-source-shortcuts button:hover { color: var(--accent); border-color: rgba(55, 179, 148, 0.35); background: var(--accent-soft); }
 
-.docs-editor-pane { position: relative; display: flex; flex-direction: column; background: #191a19; border-radius: 6px; }
+.docs-editor-pane { position: relative; display: flex; flex-direction: column; background: var(--bg); border-radius: var(--r-lg); box-shadow: var(--hi-edge), var(--elev-1); }
 .docs-editor-loading { flex: 1; display: flex; align-items: center; justify-content: center; gap: 9px; color: var(--faint); font-size: 11px; }
 .docs-editor-shell { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .docs-editor-caption {
@@ -1308,13 +1504,13 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 10px;
   border-bottom: 1px solid var(--border-soft);
-  background: #161717;
+  background: var(--panel);
 }
 .docs-editor-caption > div { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.docs-format-pill { padding: 2px 5px; border: 1px solid var(--border); border-radius: 3px; color: var(--faint); font: 7px/1.2 Consolas, "Courier New", monospace; letter-spacing: 0.07em; }
-.docs-editor-caption-meta { color: var(--faint); font: 8px/1 Consolas, "Courier New", monospace; white-space: nowrap; }
+.docs-format-pill { padding: 2px 5px; border: 1px solid var(--border); border-radius: 3px; color: var(--faint); font: 10px/1.2 Consolas, "Courier New", monospace; letter-spacing: 0.07em; }
+.docs-editor-caption-meta { color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; white-space: nowrap; }
 .docs-editor-caption-meta span + span { padding-left: 8px; border-left: 1px solid var(--border-soft); }
-.docs-paper-scroll { flex: 1; min-height: 0; overflow: auto; padding: 14px; background: radial-gradient(circle at 50% 0, rgba(232, 225, 212, 0.06), transparent 45%), #191a19; }
+.docs-paper-scroll { flex: 1; min-height: 0; overflow: auto; padding: 14px; background: radial-gradient(circle at 50% 0, rgba(232, 225, 212, 0.06), transparent 45%), var(--bg); }
 .docs-paper {
   position: relative;
   width: min(820px, 100%);
@@ -1346,7 +1542,7 @@ onBeforeUnmount(() => {
   right: 0;
   width: 18px;
   height: 18px;
-  background: linear-gradient(225deg, #191a19 50%, rgba(102, 88, 63, 0.28) 51%);
+  background: linear-gradient(225deg, var(--bg) 50%, rgba(102, 88, 63, 0.28) 51%);
 }
 .docs-paper-head {
   position: relative;
@@ -1356,7 +1552,7 @@ onBeforeUnmount(() => {
   padding-bottom: 8px;
   border-bottom: 1px solid rgba(72, 63, 49, 0.22);
   color: rgba(63, 56, 43, 0.53);
-  font: 8px/1.3 Consolas, "Courier New", monospace;
+  font: 10px/1.3 Consolas, "Courier New", monospace;
   letter-spacing: 0.1em;
 }
 .docs-paper-title {
@@ -1372,7 +1568,7 @@ onBeforeUnmount(() => {
   letter-spacing: 0.01em;
 }
 .docs-paper-title::placeholder { color: rgba(55, 49, 39, 0.32); }
-.docs-paper-meta { position: relative; display: flex; justify-content: space-between; gap: 12px; padding-bottom: 13px; border-bottom: 1px solid rgba(72, 63, 49, 0.16); color: rgba(63, 56, 43, 0.48); font: 8px/1.3 Consolas, "Courier New", monospace; letter-spacing: 0.04em; }
+.docs-paper-meta { position: relative; display: flex; justify-content: space-between; gap: 12px; padding-bottom: 13px; border-bottom: 1px solid rgba(72, 63, 49, 0.16); color: rgba(63, 56, 43, 0.48); font: 10px/1.3 Consolas, "Courier New", monospace; letter-spacing: 0.04em; }
 .docs-paper-content {
   position: relative;
   width: 100%;
@@ -1387,12 +1583,12 @@ onBeforeUnmount(() => {
   background: transparent;
   color: #343129;
   font: 15px/2.05 "Iowan Old Style", "Source Han Serif SC", "Noto Serif SC", "Songti SC", serif;
-  caret-color: #27715f;
+  caret-color: var(--accent);
   field-sizing: content;
 }
 .docs-paper-content::placeholder { color: rgba(58, 52, 42, 0.36); }
-.docs-paper-content::selection { background: rgba(16, 163, 127, 0.2); }
-.docs-paper-foot { position: relative; margin-top: 22px; padding-top: 8px; border-top: 1px solid rgba(72, 63, 49, 0.18); display: flex; justify-content: space-between; color: rgba(63, 56, 43, 0.45); font: 7px/1.2 Consolas, "Courier New", monospace; letter-spacing: 0.09em; }
+.docs-paper-content::selection { background: rgba(55, 179, 148, 0.2); }
+.docs-paper-foot { position: relative; margin-top: 22px; padding-top: 8px; border-top: 1px solid rgba(72, 63, 49, 0.18); display: flex; justify-content: space-between; color: rgba(63, 56, 43, 0.45); font: 10px/1.2 Consolas, "Courier New", monospace; letter-spacing: 0.09em; }
 .docs-editor-status {
   flex: none;
   height: 30px;
@@ -1401,9 +1597,9 @@ onBeforeUnmount(() => {
   gap: 13px;
   padding: 0 12px;
   border-top: 1px solid var(--border-soft);
-  background: #141515;
+  background: var(--sidebar);
   color: var(--faint);
-  font: 8px/1 Consolas, "Courier New", monospace;
+  font: 10px/1 Consolas, "Courier New", monospace;
 }
 .docs-status-left { display: flex; align-items: center; gap: 5px; }
 .docs-status-left i { width: 5px; height: 5px; border-radius: 50%; background: var(--faint); }
@@ -1423,10 +1619,10 @@ onBeforeUnmount(() => {
   align-items: center;
   color: rgba(48, 43, 34, 0.6);
   background: var(--docs-paper);
-  box-shadow: 9px 10px 0 #202120, 10px 11px 0 var(--border-soft);
+  box-shadow: 9px 10px 0 var(--surface), 10px 11px 0 var(--border-soft);
   transform: rotate(-2.5deg);
 }
-.docs-empty-sheet > span { align-self: flex-start; margin-bottom: 30px; color: rgba(48, 43, 34, 0.35); font: 8px/1 Consolas, "Courier New", monospace; }
+.docs-empty-sheet > span { align-self: flex-start; margin-bottom: 30px; color: rgba(48, 43, 34, 0.35); font: 10px/1 Consolas, "Courier New", monospace; }
 .docs-empty-sheet i { width: 100%; height: 1px; margin-top: 13px; background: rgba(48, 43, 34, 0.13); }
 .docs-editor-empty h2 { margin: 8px 0 6px; font-size: 18px; font-weight: 600; }
 .docs-editor-empty p { max-width: 400px; margin: 0; color: var(--faint); font-size: 11px; line-height: 1.7; }
@@ -1444,138 +1640,6 @@ onBeforeUnmount(() => {
 }
 .docs-empty-actions button:hover { border-color: var(--accent); color: var(--accent); }
 .docs-empty-actions button.primary { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
-.docs-assist-rail { display: flex; flex-direction: column; border-radius: 6px; background: #141515; }
-.docs-assist-head { min-height: 63px; }
-.docs-ai-live { display: flex; align-items: center; gap: 5px; color: var(--accent); font: 8px/1 Consolas, "Courier New", monospace; letter-spacing: 0.06em; }
-.docs-ai-live i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
-.docs-ai-live.busy { color: var(--warn); }
-.docs-ai-live.busy i { animation: docs-pulse 0.9s infinite; }
-.docs-action-grid {
-  flex: none;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
-  padding: 9px;
-  border-bottom: 1px solid var(--border-soft);
-}
-.docs-action-grid button {
-  min-width: 0;
-  min-height: 62px;
-  display: grid;
-  grid-template-columns: 18px minmax(0, 1fr);
-  grid-template-rows: auto auto;
-  column-gap: 5px;
-  align-content: center;
-  padding: 8px;
-  border: 1px solid var(--border-soft);
-  border-radius: 4px;
-  text-align: left;
-  color: var(--muted);
-  transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
-}
-.docs-action-grid button:hover:not(:disabled) { background: #1b1c1c; border-color: #444; }
-.docs-action-grid button.active { border-color: rgba(16, 163, 127, 0.65); background: rgba(16, 163, 127, 0.09); color: var(--text); }
-.docs-action-grid button:disabled { opacity: 0.38; cursor: default; }
-.docs-action-grid button > span { grid-row: 1 / 3; color: var(--faint); font: 8px/1.2 Consolas, "Courier New", monospace; }
-.docs-action-grid button.active > span { color: var(--accent); }
-.docs-action-grid strong { font-size: 11px; font-weight: 600; }
-.docs-action-grid small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font-size: 8px; }
-.docs-assist-brief { flex: none; padding: 11px; border-bottom: 1px solid var(--border-soft); }
-.docs-brief-label { display: flex; align-items: center; gap: 5px; color: var(--info); font-size: 9px; }
-.docs-brief-label span { flex: 1; }
-.docs-brief-label small { color: var(--faint); font: 8px/1 Consolas, "Courier New", monospace; }
-.docs-assist-brief > p { margin: 7px 0 0; color: var(--faint); font-size: 9px; line-height: 1.55; }
-.docs-instruction { display: flex; flex-direction: column; gap: 5px; margin-top: 9px; }
-.docs-instruction > span { display: flex; justify-content: space-between; color: var(--muted); font-size: 9px; }
-.docs-instruction > span b { color: var(--faint); font-size: 8px; font-weight: 400; }
-.docs-instruction textarea {
-  width: 100%;
-  min-height: 52px;
-  resize: vertical;
-  padding: 7px 8px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  outline: 0;
-  background: #191a1a;
-  color: var(--text);
-  font-size: 10px;
-  line-height: 1.55;
-}
-.docs-instruction textarea:focus { border-color: #45675d; }
-.docs-instruction textarea::placeholder { color: #515151; }
-.docs-selection-hint { color: var(--faint); font-size: 8px; }
-.docs-summary-brief { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px; margin-top: 9px; }
-.docs-summary-brief > span { grid-column: 1 / -1; color: var(--faint); font-size: 8px; }
-.docs-summary-brief div { padding: 6px; border: 1px solid var(--border-soft); border-radius: 3px; color: var(--muted); font-size: 8px; }
-.docs-summary-brief b { display: block; margin-bottom: 2px; color: var(--faint); font: 7px/1 Consolas, "Courier New", monospace; }
-.docs-assist-output {
-  flex: 1;
-  min-height: 150px;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background:
-    linear-gradient(rgba(255, 255, 255, 0.018) 1px, transparent 1px),
-    #111212;
-  background-size: 100% 24px;
-}
-.docs-output-head {
-  flex: none;
-  height: 28px;
-  padding: 0 10px;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  border-bottom: 1px solid var(--border-soft);
-  color: var(--faint);
-  font-size: 8px;
-}
-.docs-output-head > span:first-child { display: flex; align-items: center; gap: 5px; flex: 1; }
-.docs-model-name { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #626262; font: 7px/1 Consolas, "Courier New", monospace; text-transform: uppercase; }
-.docs-thinking { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 18px; text-align: center; color: var(--faint); }
-.docs-thinking > span { display: flex; gap: 3px; margin-bottom: 3px; }
-.docs-thinking i { width: 4px; height: 14px; background: var(--accent); animation: docs-wave 1s infinite ease-in-out; }
-.docs-thinking i:nth-child(2) { animation-delay: 0.12s; }
-.docs-thinking i:nth-child(3) { animation-delay: 0.24s; }
-.docs-thinking strong { color: var(--muted); font-size: 10px; font-weight: 500; }
-.docs-thinking small { font-size: 8px; }
-.docs-output-body { flex: 1; overflow: auto; padding: 11px; position: relative; }
-.docs-output-body pre { margin: 0; color: #c6c6c3; font: 10px/1.75 "Iowan Old Style", "Source Han Serif SC", "Noto Serif SC", "Songti SC", serif; white-space: pre-wrap; word-break: break-word; }
-.docs-cursor { display: inline-block; width: 5px; height: 12px; vertical-align: -2px; background: var(--accent); animation: docs-blink 0.85s steps(1) infinite; }
-.docs-output-empty { flex: 1; padding: 22px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; text-align: center; color: var(--faint); }
-.docs-output-empty svg { color: #3f5c54; }
-.docs-output-empty strong { color: var(--muted); font-size: 10px; font-weight: 500; }
-.docs-output-empty p { max-width: 220px; margin: 0; font-size: 8px; line-height: 1.65; }
-.docs-output-error { flex: 1; padding: 18px; color: #b17777; }
-.docs-output-error strong { font-size: 10px; }
-.docs-output-error p { margin: 6px 0 10px; font-size: 9px; line-height: 1.55; }
-.docs-output-error button { padding: 4px 8px; border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 3px; color: #e58d8d; font-size: 9px; }
-.docs-stopped-note { flex: none; padding: 5px 10px; border-top: 1px solid var(--border-soft); color: var(--warn); font-size: 8px; }
-.docs-assist-actions { flex: none; padding: 8px; border-top: 1px solid var(--border-soft); background: #151616; }
-.docs-run {
-  width: 100%;
-  min-height: 34px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  border: 1px solid var(--accent);
-  border-radius: 4px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 10px;
-}
-.docs-run:hover:not(:disabled) { background: rgba(16, 163, 127, 0.22); }
-.docs-run:disabled { opacity: 0.4; }
-.docs-run kbd { margin-left: auto; margin-right: 5px; border-color: rgba(16, 163, 127, 0.25); color: rgba(16, 163, 127, 0.65); }
-.docs-run.stop { border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.08); color: var(--warn); }
-.docs-output-actions { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 6px; }
-.docs-output-actions button { min-height: 25px; padding: 0 6px; display: inline-flex; align-items: center; gap: 3px; border: 1px solid var(--border-soft); border-radius: 3px; color: var(--faint); font-size: 8px; }
-.docs-output-actions button:hover:not(:disabled) { color: var(--text); border-color: var(--border); background: var(--surface); }
-.docs-output-actions button:disabled { opacity: 0.3; }
-.docs-output-actions button.armed { border-color: rgba(245, 158, 11, 0.5); color: var(--warn); }
-.docs-assist-foot { flex: none; height: 25px; padding: 0 9px; display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--border-soft); color: #525252; font: 7px/1 Consolas, "Courier New", monospace; }
-.docs-assist-foot span:first-child { flex: 1; }
 
 .docs-modal-layer {
   position: fixed;
@@ -1594,14 +1658,14 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid #3b3c3c;
+  border: 1px solid var(--border);
   border-radius: 7px;
-  background: #161717;
+  background: var(--panel);
   box-shadow: 0 28px 80px rgba(0, 0, 0, 0.58);
 }
 .docs-modal-head { flex: none; padding: 16px 17px 13px; display: flex; align-items: flex-start; justify-content: space-between; border-bottom: 1px solid var(--border-soft); }
 .docs-modal-head h2 { margin: 4px 0 0; font-size: 16px; font-weight: 600; }
-.docs-modal-head > button { width: 29px; height: 29px; display: grid; place-items: center; border: 1px solid var(--border-soft); border-radius: 4px; color: var(--faint); }
+.docs-modal-head > button { width: 32px; height: 32px; display: grid; place-items: center; border: 1px solid var(--border-soft); border-radius: 4px; color: var(--faint); }
 .docs-modal-head > button:hover { color: var(--text); background: var(--surface); }
 .docs-create-types { flex: none; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; padding: 13px 17px 8px; }
 .docs-create-types button {
@@ -1618,33 +1682,33 @@ onBeforeUnmount(() => {
   text-align: left;
   color: var(--faint);
 }
-.docs-create-types button:hover { border-color: #454545; background: #1b1c1c; }
+.docs-create-types button:hover { border-color: var(--border); background: var(--surface); }
 .docs-create-types button.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
 .docs-create-types svg { grid-row: 1 / 3; align-self: center; }
 .docs-create-types strong { color: var(--muted); font-size: 11px; font-weight: 600; }
 .docs-create-types button.active strong { color: var(--text); }
-.docs-create-types small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 8px; }
+.docs-create-types small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
 .docs-create-title { flex: none; display: flex; flex-direction: column; gap: 5px; padding: 6px 17px 7px; }
-.docs-create-title > span { display: flex; justify-content: space-between; color: var(--muted); font-size: 9px; }
-.docs-create-title small { color: var(--faint); font-size: 8px; }
-.docs-create-title input { height: 36px; padding: 0 10px; border: 1px solid var(--border); border-radius: 4px; outline: 0; background: #191a1a; font-size: 12px; }
-.docs-create-title input:focus { border-color: #45675d; }
+.docs-create-title > span { display: flex; justify-content: space-between; color: var(--muted); font-size: 10px; }
+.docs-create-title small { color: var(--faint); font-size: 10px; }
+.docs-create-title input { height: 36px; padding: 0 10px; border: 1px solid var(--border); border-radius: 4px; outline: 0; background: var(--bg); font-size: 12px; }
+.docs-create-title input:focus { border-color: rgba(55, 179, 148, 0.35); }
 .docs-source-search { margin: 3px 17px 7px; flex: none; }
-.docs-source-list { flex: 1; min-height: 100px; overflow: auto; margin: 0 17px; border: 1px solid var(--border-soft); border-radius: 4px; background: #121313; }
+.docs-source-list { flex: 1; min-height: 100px; overflow: auto; margin: 0 17px; border: 1px solid var(--border-soft); border-radius: 4px; background: var(--sidebar); }
 .docs-source-list > button { width: 100%; display: grid; grid-template-columns: 37px minmax(0, 1fr) 20px; gap: 8px; align-items: center; padding: 10px; text-align: left; border-bottom: 1px solid var(--border-soft); }
 .docs-source-list > button:last-of-type { border-bottom: 0; }
-.docs-source-list > button:hover { background: #1a1b1b; }
-.docs-source-list > button.active { background: rgba(16, 163, 127, 0.08); }
-.docs-source-type { color: var(--faint); font: 8px/1 Consolas, "Courier New", monospace; letter-spacing: 0.06em; }
+.docs-source-list > button:hover { background: var(--bg); }
+.docs-source-list > button.active { background: rgba(55, 179, 148, 0.08); }
+.docs-source-type { color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; letter-spacing: 0.06em; }
 .docs-source-list > button.active .docs-source-type { color: var(--accent); }
 .docs-source-copy { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .docs-source-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; font-weight: 500; }
-.docs-source-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font-size: 8px; }
+.docs-source-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font-size: 10px; }
 .docs-source-check { color: var(--accent); }
 .docs-source-state { min-height: 100px; }
 .docs-modal-foot { flex: none; display: flex; align-items: center; gap: 7px; padding: 13px 17px; border-top: 1px solid var(--border-soft); }
-.docs-modal-foot > span { flex: 1; color: var(--faint); font-size: 8px; }
-.docs-modal-foot > button { min-height: 32px; padding: 0 12px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); font-size: 10px; }
+.docs-modal-foot > span { flex: 1; color: var(--faint); font-size: 10px; }
+.docs-modal-foot > button { min-height: 36px; padding: 0 12px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); font-size: 11px; }
 .docs-modal-foot > button:hover { color: var(--text); background: var(--surface); }
 .docs-modal-foot > button.primary { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
 .docs-modal-foot > button:disabled { opacity: 0.4; cursor: default; }
@@ -1652,17 +1716,12 @@ onBeforeUnmount(() => {
 .spin { animation: docs-spin 0.9s linear infinite; }
 @keyframes docs-spin { to { transform: rotate(360deg); } }
 @keyframes docs-pulse { 50% { opacity: 0.35; } }
-@keyframes docs-wave { 0%, 100% { height: 6px; opacity: 0.35; } 50% { height: 16px; opacity: 1; } }
-@keyframes docs-blink { 50% { opacity: 0; } }
 @media (max-width: 1240px) and (min-width: 921px) {
-  .docs-body { grid-template-columns: 224px minmax(0, 1fr) 286px; padding-left: 8px; padding-right: 8px; }
+  .docs-body { grid-template-columns: var(--split-l, 224px) 10px minmax(0, 1fr) 10px var(--split-r, 288px); padding-left: 8px; padding-right: 8px; }
   .docs-top-metrics { display: none; }
   .docs-paper { padding: 28px 36px 24px 54px; }
   .docs-paper-title { font-size: 27px; }
   .docs-editor-caption-meta span:nth-child(2) { display: none; }
-  .docs-action-grid small { display: none; }
-  .docs-action-grid button { min-height: 48px; grid-template-rows: auto; }
-  .docs-assist-foot span:nth-child(2) { display: none; }
 }
 
 @media (max-width: 920px) {
@@ -1670,7 +1729,7 @@ onBeforeUnmount(() => {
   .docs-back { width: 28px; height: 28px; }
   .docs-title-group { flex: 1; }
   .docs-title-group h1 { max-width: 48vw; font-size: 13px; }
-  .docs-eyebrow { font-size: 7px; letter-spacing: 0.09em; }
+  .docs-eyebrow { font-size: 10px; letter-spacing: 0.09em; }
   .docs-top-metrics { display: none; }
   .docs-save-state { display: none; }
   .docs-top-actions { gap: 3px; }
@@ -1683,7 +1742,7 @@ onBeforeUnmount(() => {
     gap: 3px;
     padding: 5px 8px 0;
     border-bottom: 1px solid var(--border-soft);
-    background: #151616;
+    background: var(--panel);
   }
   .docs-mobile-nav button {
     height: 33px;
@@ -1696,16 +1755,19 @@ onBeforeUnmount(() => {
     color: var(--faint);
     font-size: 10px;
   }
-  .docs-mobile-nav button span { font: 7px/1 Consolas, "Courier New", monospace; }
-  .docs-mobile-nav button small { color: #535353; font: 8px/1 Consolas, "Courier New", monospace; }
+  .docs-mobile-nav button span { font: 10px/1 Consolas, "Courier New", monospace; }
+  .docs-mobile-nav button small { color: var(--faint); font: 10px/1 Consolas, "Courier New", monospace; }
   .docs-mobile-nav button.active { border-color: var(--border); background: var(--surface); color: var(--text); }
   .docs-body { display: block; padding: 7px 7px calc(var(--dock-h) + 8px); overflow: hidden; }
   .docs-register,
   .docs-editor-pane,
-  .docs-assist-rail { display: none; height: 100%; border-radius: 5px; }
+  .agent-panel { display: none; height: 100%; border-radius: 5px; }
   .docs-ws[data-pane="library"] .docs-register,
   .docs-ws[data-pane="editor"] .docs-editor-pane,
-  .docs-ws[data-pane="assist"] .docs-assist-rail { display: flex; }
+  .docs-ws[data-pane="panel"] .agent-panel { display: flex; }
+  /* AgentPanel 自带 scoped 样式，靠提高选择器权重压过它自己的 display:flex */
+  .docs-ws .docs-body .agent-panel { display: none; }
+  .docs-ws[data-pane="panel"] .docs-body .agent-panel { display: flex; }
   .docs-register-list { padding-bottom: 8px; }
   .docs-editor-caption { height: 37px; padding: 0 9px; }
   .docs-editor-caption-meta span:nth-child(2) { display: none; }
@@ -1714,15 +1776,10 @@ onBeforeUnmount(() => {
   .docs-paper::before { background: radial-gradient(circle at 15% 22%, rgba(111, 91, 57, 0.04), transparent 30%); }
   .docs-paper-title { margin-top: 19px; font-size: 24px; }
   .docs-paper-content { min-height: 420px; font-size: 14px; line-height: 1.95; }
-  .docs-paper-meta { font-size: 7px; }
+  .docs-paper-meta { font-size: 10px; }
   .docs-paper-meta span:first-child { max-width: 54%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .docs-editor-status { gap: 8px; height: 28px; padding: 0 8px; }
   .docs-editor-status span:nth-of-type(2) { display: none; }
-  .docs-assist-rail { overflow: auto; }
-  .docs-assist-output { min-height: 220px; }
-  .docs-assist-actions { position: sticky; bottom: 0; z-index: 2; }
-  .docs-assist-foot { display: none; }
-  .docs-action-grid small { display: block; }
   .docs-create-types { padding-left: 12px; padding-right: 12px; }
   .docs-create-title,
   .docs-modal-head,
@@ -1736,7 +1793,7 @@ onBeforeUnmount(() => {
   .docs-icon-btn:nth-of-type(1) { display: none; }
   .docs-paper { padding: 24px 15px 22px 31px; }
   .docs-paper-title { font-size: 22px; }
-  .docs-paper-head { font-size: 7px; }
+  .docs-paper-head { font-size: 10px; }
   .docs-paper-head span:last-child { display: none; }
   .docs-paper-content { min-height: 390px; font-size: 13px; }
   .docs-editor-caption .docs-kicker { max-width: 57vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1755,6 +1812,5 @@ onBeforeUnmount(() => {
   .docs-modal-foot > span { display: none; }
   .docs-modal-foot { justify-content: flex-end; }
   .docs-source-list { min-height: 80px; }
-  .docs-output-actions button { flex: 1; justify-content: center; }
 }
 </style>

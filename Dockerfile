@@ -63,7 +63,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 # 运行期依赖：ffmpeg（yt-dlp 抽音轨）+ Playwright 浏览器的系统库。
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+ && apt-get install -y --no-install-recommends ffmpeg ca-certificates libatomic1 \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /opt/venv /opt/venv

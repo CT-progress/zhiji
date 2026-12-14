@@ -375,3 +375,128 @@ def test_document_order_is_stable_when_clock_does_not_advance(
     assert second["updated_at"] == "2026-10-27T08:00:00.000001+00:00"
     listed = client.get("/api/docs", headers=headers)
     assert [item["id"] for item in listed.json()["documents"]] == [second["id"], first["id"]]
+
+
+import time
+
+TERMINAL_DOC = {"succeeded", "failed", "cancelled"}
+
+
+def _wait_batch(client, token, batch_id, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        response = client.get(f"/api/docs/batches/{batch_id}", headers=_headers(token))
+        assert response.status_code == 200, response.text
+        summary = response.json()["summary"]
+        if summary["total"] and summary["succeeded"] + summary["failed"] + summary["cancelled"] == summary["total"]:
+            return response.json()
+        time.sleep(0.05)
+    raise AssertionError("batch did not finish in time")
+
+
+def test_doc_convert_single_to_html(client: TestClient) -> None:
+    _, token = _register_and_login(client, "alice")
+    headers = _headers(token)
+    doc = _create_doc(
+        client,
+        token,
+        title="转换目标",
+        content="# 标题\n\n**加粗** 与 `代码`，以及 [链接](https://example.com)。",
+    )
+
+    created = client.post(
+        f"/api/docs/{doc['id']}/convert",
+        headers=headers,
+        json={"target_format": "html"},
+    )
+    assert created.status_code == 200, created.text
+    batch_id = created.json()["batch_id"]
+    task = created.json()["task"]
+    assert task["type"] == "doc.convert"
+    assert task["parent_id"] == batch_id
+
+    result = _wait_batch(client, token, batch_id)
+    summary = result["summary"]
+    assert summary["succeeded"] == 1
+    assert summary["failed"] == 0
+    finished = result["tasks"][0]
+    assert finished["status"] == "succeeded"
+    artifact = finished["result"]["document"]
+    assert artifact["format"] == "html"
+    assert artifact["source_type"] == "conversion"
+    assert artifact["source_id"] == doc["id"]
+    assert "<h1>标题</h1>" in artifact["content"]
+    assert "<strong>加粗</strong>" in artifact["content"]
+    assert "<code>代码</code>" in artifact["content"]
+
+    exported = client.get(
+        f"/api/docs/{artifact['id']}/export", headers=headers, params={"target_format": "html"}
+    )
+    assert exported.status_code == 200
+    assert exported.headers["content-type"].startswith("text/html")
+    assert "<h1>标题</h1>" in exported.text
+
+
+def test_doc_batch_convert_and_retry(client: TestClient) -> None:
+    _, token = _register_and_login(client, "alice")
+    headers = _headers(token)
+    docs = [
+        _create_doc(client, token, title=f"批量 {index}", content="# 文档\n\n正文内容。")
+        for index in range(3)
+    ]
+
+    created = client.post(
+        "/api/docs/batch",
+        headers=headers,
+        json={"doc_ids": [item["id"] for item in docs], "target_format": "text"},
+    )
+    assert created.status_code == 200, created.text
+    batch_id = created.json()["batch_id"]
+    assert created.json()["summary"]["total"] == 3
+    assert len(created.json()["tasks"]) == 3
+
+    result = _wait_batch(client, token, batch_id)
+    assert result["summary"]["succeeded"] == 3
+    assert result["summary"]["failed"] == 0
+    for task in result["tasks"]:
+        assert task["status"] == "succeeded"
+        assert task["result"]["document"]["format"] == "text"
+        assert "正文内容" in task["result"]["document"]["content"]
+
+    # 重新运行已成功的批次：失败/取消列表为空
+    retried = client.post(f"/api/docs/batches/{batch_id}/run", headers=headers)
+    assert retried.status_code == 200
+    assert retried.json()["count"] == 0
+
+    # 删除产物
+    deleted = client.delete(f"/api/docs/batches/{batch_id}/artifacts", headers=headers)
+    assert deleted.status_code == 200
+    assert deleted.json()["count"] == 3
+
+
+def test_doc_batch_validation_and_isolation(client: TestClient) -> None:
+    _, token = _register_and_login(client, "alice")
+    headers = _headers(token)
+    doc = _create_doc(client, token, title="隔离文档", content="正文")
+
+    empty = client.post("/api/docs/batch", headers=headers, json={"doc_ids": []})
+    assert empty.status_code == 400
+
+    missing = client.post(
+        "/api/docs/batch", headers=headers, json={"doc_ids": ["not-a-doc"]}
+    )
+    assert missing.status_code == 404
+
+    not_found = client.get("/api/docs/batches/unknown", headers=headers)
+    assert not_found.status_code == 404
+
+    _, bob_token = _register_and_login(client, "bob")
+    bob_headers = _headers(bob_token)
+    assert (
+        client.post(
+            f"/api/docs/{doc['id']}/convert",
+            headers=bob_headers,
+            json={"target_format": "html"},
+        ).status_code
+        == 404
+    )

@@ -8,6 +8,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -54,6 +55,19 @@ class TaskRow(Base):
     )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    #: 到期时间；None 表示立即可执行。提醒、批量文档与批量媒体靠它延后执行。
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    #: 父任务 id：批量处理时子任务指向批次主任务，便于聚合整体进度。
+    parent_id: Mapped[str | None] = mapped_column(String(36), default=None, index=True)
+    #: 幂等键：同一个键只会存在一个任务，用于跨工作区重复触发去重。
+    dedupe_key: Mapped[str | None] = mapped_column(String(120), default=None)
+
+    __table_args__ = (
+        # 任务认领的热路径：按状态过滤后按到期时间排序。
+        Index("ix_tasks_status_scheduled_at", "status", "scheduled_at"),
+        # 幂等入队。唯一索引不把 NULL 视为重复值，未指定幂等键的任务不受限制。
+        Index("ux_tasks_dedupe_key", "dedupe_key", unique=True),
+    )
 
     def __repr__(self) -> str:
         return f"<TaskRow id={self.id!r} type={self.type!r} status={self.status!r}>"
@@ -271,6 +285,12 @@ class NoteRow(Base):
     content: Mapped[str] = mapped_column(Text, default="")
     tags: Mapped[str] = mapped_column(String(500), default="")
     pinned: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    #: 提醒时间；None 表示不提醒。日历视图按它聚合。
+    remind_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    #: 重复规则（如 daily / weekly / 自定义 RRULE 片段）；None 表示单次提醒。
+    recurrence: Mapped[str | None] = mapped_column(String(32), default=None)
+    #: 习惯打卡标识：同一个 key 的笔记视为同一条习惯记录。
+    habit_key: Mapped[str | None] = mapped_column(String(64), default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, index=True
@@ -296,6 +316,10 @@ class TodoRow(Base):
     note_id: Mapped[str | None] = mapped_column(
         ForeignKey("notes.id", ondelete="SET NULL"), default=None, index=True
     )
+    #: 提醒时间；None 表示不提醒。与 due_date 分离，截止日不等于提醒时刻。
+    remind_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    #: 重复规则（如 daily / weekly / 自定义 RRULE 片段）；None 表示单次待办。
+    recurrence: Mapped[str | None] = mapped_column(String(32), default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
@@ -319,6 +343,8 @@ class DocRow(Base):
     format: Mapped[str] = mapped_column(String(16), default="markdown")
     source_type: Mapped[str] = mapped_column(String(24), default="blank", index=True)
     source_id: Mapped[str | None] = mapped_column(String(36), default=None)
+    #: 批处理批次号：同一次提交的多篇文档共用一个批次，便于聚合进度。
+    batch_id: Mapped[str | None] = mapped_column(String(36), default=None, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, index=True
@@ -427,8 +453,14 @@ class KnowledgeDocumentRow(Base):
     size: Mapped[int] = mapped_column(Integer, default=0)
     content_text: Mapped[str] = mapped_column(Text, default="")
     content_markdown: Mapped[str] = mapped_column(Text, default="")
+    tags_json: Mapped[str] = mapped_column(Text, default="[]")
     status: Mapped[str] = mapped_column(String(20), default="indexed", index=True)
     error: Mapped[str] = mapped_column(Text, default="")
+    #: 回流来源：manual / note / media / doc。配合 source_id 实现自动入库的幂等。
+    source_type: Mapped[str] = mapped_column(String(24), default="manual", index=True)
+    #: 来源对象 id（笔记 id、视频任务 id 或文档 id）；manual 时为 None。
+    source_id: Mapped[str | None] = mapped_column(String(36), default=None)
+    original_file_key: Mapped[str | None] = mapped_column(String(80), default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
@@ -438,8 +470,36 @@ class KnowledgeDocumentRow(Base):
         return f"<KnowledgeDocumentRow id={self.id!r} title={self.title!r}>"
 
 
+class KnowledgeImportRow(Base):
+    __tablename__ = "knowledge_imports"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    library_id: Mapped[str] = mapped_column(
+        ForeignKey("knowledge_libraries.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True, default=None
+    )
+    filename: Mapped[str] = mapped_column(String(255))
+    title: Mapped[str] = mapped_column(String(240), default="")
+    mime_type: Mapped[str] = mapped_column(String(120), default="text/plain")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    content_text: Mapped[str] = mapped_column(Text, default="")
+    content_markdown: Mapped[str] = mapped_column(Text, default="")
+    tags_json: Mapped[str] = mapped_column(Text, default="[]")
+    status: Mapped[str] = mapped_column(String(20), default="parsing", index=True)
+    error_code: Mapped[str] = mapped_column(String(40), default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    original_file_key: Mapped[str | None] = mapped_column(String(80), default=None)
+    document_id: Mapped[str | None] = mapped_column(String(36), default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+
+
 class KnowledgeChunkRow(Base):
-    """资料切片：保存检索文本、原文位置和本地哈希向量。"""
+    """资料切片：保存检索文本、原文位置及版本化语义向量。"""
 
     __tablename__ = "knowledge_chunks"
 
@@ -453,10 +513,167 @@ class KnowledgeChunkRow(Base):
     ordinal: Mapped[int] = mapped_column(Integer, default=0)
     text: Mapped[str] = mapped_column(Text)
     embedding_json: Mapped[str] = mapped_column(Text, default="[]")
+    embedding_model: Mapped[str] = mapped_column(String(160), default="")
+    heading_path: Mapped[str] = mapped_column(Text, default="")
     char_count: Mapped[int] = mapped_column(Integer, default=0)
     start_offset: Mapped[int] = mapped_column(Integer, default=0)
     end_offset: Mapped[int] = mapped_column(Integer, default=0)
+    page_numbers_json: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     def __repr__(self) -> str:
         return f"<KnowledgeChunkRow id={self.id!r} document_id={self.document_id!r}>"
+
+
+class KnowledgePostingRow(Base):
+    """BM25 倒排索引中的一个切片词项。"""
+
+    __tablename__ = "knowledge_postings"
+    __table_args__ = (UniqueConstraint("chunk_id", "term", name="uq_knowledge_posting"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chunk_id: Mapped[int] = mapped_column(
+        ForeignKey("knowledge_chunks.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[str | None] = mapped_column(String(36), index=True, default=None)
+    term: Mapped[str] = mapped_column(String(80), index=True)
+    frequency: Mapped[int] = mapped_column(Integer, default=1)
+    token_count: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class KnowledgeIndexBuildRow(Base):
+    """Persisted vector-index rebuild progress."""
+
+    __tablename__ = "knowledge_index_builds"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), index=True, default=None)
+    library_id: Mapped[str | None] = mapped_column(String(36), index=True, default=None)
+    document_ids_json: Mapped[str] = mapped_column(Text, default='[]')
+    model_id: Mapped[str] = mapped_column(String(160))
+    status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    completed: Mapped[int] = mapped_column(Integer, default=0)
+    max_chunk_id: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class KnowledgeStagedEmbeddingRow(Base):
+    """Staged vectors do not affect searches until the build commits."""
+
+    __tablename__ = "knowledge_staged_embeddings"
+
+    chunk_id: Mapped[int] = mapped_column(
+        ForeignKey("knowledge_chunks.id", ondelete="CASCADE"), primary_key=True
+    )
+    build_id: Mapped[str] = mapped_column(String(36), index=True)
+    model_id: Mapped[str] = mapped_column(String(160))
+    embedding_json: Mapped[str] = mapped_column(Text)
+
+
+class AgentRunRow(Base):
+    """一次 agent 运行。M2 全局入口复用同一张表，只多一个 source 字段区分入口。
+
+    字段定义见 ``docs/DESIGN_DOCS_AGENT.md`` §4。三条设计要点：
+
+    - ``state_json`` 存整个 ``AgentState.model_dump(mode="json")``，是「挂起-确认-
+      续跑」的唯一依据；必须包含完整 ``messages``（含 assistant ``tool_calls``），
+      否则续跑时模型看不到自己上一步要调什么工具；
+    - ``source`` 区分入口（``docs`` / ``global``），M2 全局入口复用本表的关键；
+    - ``doc_id`` 可空，M2 全局入口没有绑定文档。
+    """
+
+    __tablename__ = "agent_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True, default=None
+    )
+    #: 会话 id：M1 由前端生成一个 panel 级 uuid，M2 复用全局会话 id
+    conversation_id: Mapped[str | None] = mapped_column(String(36), index=True, default=None)
+    #: 入口来源：docs（M1）/ global（M2）。M2 全局入口复用本表的关键
+    source: Mapped[str] = mapped_column(String(24), default="docs", index=True)
+    #: running / waiting_approval / succeeded / failed / cancelled / interrupted
+    status: Mapped[str] = mapped_column(String(20), index=True, default="running")
+    #: 用户原始输入
+    goal: Mapped[str] = mapped_column(Text, default="")
+    #: 绑定文档上下文（M2 全局入口为 None）
+    doc_id: Mapped[str | None] = mapped_column(String(36), index=True, default=None)
+    doc_title: Mapped[str] = mapped_column(String(240), default="")
+    draft_version: Mapped[int] = mapped_column(Integer, default=0)
+    model: Mapped[str | None] = mapped_column(String(80), default=None)
+    allow_write: Mapped[bool] = mapped_column(Boolean, default=True)
+    #: AgentState 全量 JSON。「挂起-确认-续跑」与 M2 断点恢复的唯一依据
+    state_json: Mapped[str] = mapped_column(Text, default="{}")
+    final_text: Mapped[str | None] = mapped_column(Text, default=None)
+    step_count: Mapped[int] = mapped_column(Integer, default=0)
+    tool_call_count: Mapped[int] = mapped_column(Integer, default=0)
+    tokens_used: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str | None] = mapped_column(Text, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+
+    __table_args__ = (Index("ix_agent_runs_user_created", "user_id", "created_at"),)
+
+    def __repr__(self) -> str:
+        return f"<AgentRunRow id={self.id!r} status={self.status!r} source={self.source!r}>"
+
+
+class AgentStepRow(Base):
+    """决策环的一步：一次 LLM 调用 / 一次工具调用 / 一次审批。构成可回放时间轴。"""
+
+    __tablename__ = "agent_steps"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True
+    )
+    step_no: Mapped[int] = mapped_column(Integer, default=0)
+    #: llm / tool / approval
+    kind: Mapped[str] = mapped_column(String(16), default="llm")
+    #: 摘要，不是全文
+    summary: Mapped[str] = mapped_column(Text, default="")
+    #: LLM 文本输出
+    content: Mapped[str | None] = mapped_column(Text, default=None)
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    tokens: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str | None] = mapped_column(Text, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+    __table_args__ = (Index("ix_agent_steps_run_step", "run_id", "step_no"),)
+
+    def __repr__(self) -> str:
+        return f"<AgentStepRow run={self.run_id!r} no={self.step_no!r} kind={self.kind!r}>"
+
+
+class ToolInvocationRow(Base):
+    """一次工具调用明细：参数、结果摘要、审批结果、幂等键。用于成本核算与复现。"""
+
+    __tablename__ = "tool_invocations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True
+    )
+    step_id: Mapped[str | None] = mapped_column(String(36), index=True, default=None)
+    tool_call_id: Mapped[str] = mapped_column(String(64), default="")
+    tool_name: Mapped[str] = mapped_column(String(64), index=True)
+    args_json: Mapped[str] = mapped_column(Text, default="{}")
+    result_summary: Mapped[str] = mapped_column(Text, default="")
+    ok: Mapped[bool] = mapped_column(Boolean, default=True)
+    error: Mapped[str | None] = mapped_column(Text, default=None)
+    #: none / approved / rejected / auto（同 run 内同参数第二次起自动放行）
+    approval: Mapped[str] = mapped_column(String(16), default="none")
+    dedupe_key: Mapped[str | None] = mapped_column(String(120), default=None)
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+    __table_args__ = (Index("ix_tool_invocations_run_tool", "run_id", "tool_name"),)
+
+    def __repr__(self) -> str:
+        return f"<ToolInvocationRow run={self.run_id!r} tool={self.tool_name!r}>"

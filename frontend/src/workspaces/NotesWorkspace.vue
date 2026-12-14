@@ -1,16 +1,26 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { api } from '../lib/api.js'
+import { renderMarkdown } from '../lib/markdown.js'
+import AppSelect from '../components/AppSelect.vue'
+import { useSplit } from '../lib/useSplit.js'
 import { useUiStore } from '../stores/ui.js'
 import {
   ArrowLeft, Plus, Search, Pin, Trash2, Check, CalendarDays,
-  Link2, Save, ListTodo, StickyNote, X, ChevronRight,
+  Link2, Save, ListTodo, StickyNote, X, ChevronRight, Database, Eye, Pencil,
 } from 'lucide-vue-next'
 
 const ui = useUiStore()
+const {
+  style: splitStyle,
+  startDrag: startSplitDrag,
+  reset: resetSplit,
+  nudge: nudgeSplit,
+} = useSplit('notes', { left: 236, right: 348, minLeft: 180, maxLeft: 380, minRight: 260, maxRight: 520 })
 const notes = ref([])
 const todos = ref([])
 const selectedId = ref(null)
+const previewMarkdown = ref(false)
 const loading = ref(true)
 const saving = ref(false)
 const dirty = ref(false)
@@ -20,10 +30,40 @@ const mobilePane = ref('library')
 const noteTitleEl = ref(null)
 const deleteArmed = ref(false)
 const todoBusyId = ref(null)
-const newTodo = reactive({ title: '', priority: 1, due_date: '' })
+const newTodo = reactive({ title: '', priority: 1, due_date: '', remind_at: '', recurrence: '' })
 const linkTodoToNote = ref(false)
-const draft = reactive({ title: '', content: '', tags: '', pinned: false })
+const priorityOptions = [
+  { value: 2, label: '高优先', hint: '今天必须推进', dot: 'var(--warn)' },
+  { value: 1, label: '普通', hint: '按计划推进', dot: 'var(--muted)' },
+  { value: 0, label: '低优先', hint: '有空再说', dot: 'var(--faint)' },
+]
+const recurrenceOptions = [
+  { value: '', label: '不重复' },
+  { value: 'daily', label: '每天' },
+  { value: 'weekly', label: '每周' },
+  { value: 'monthly', label: '每月' },
+  { value: 'weekday', label: '工作日' },
+]
+const draft = reactive({ title: '', content: '', tags: '', pinned: false, remind_at: '', recurrence: '' })
 const tagInput = ref('')
+const mobileSection = ref('flow')
+const reminders = ref([])
+const remindersCount = ref(0)
+const remindersFired = ref([])
+const remindersBusy = ref(false)
+const remindersSyncing = ref(false)
+const calendarLoading = ref(false)
+const calendarStart = ref('')
+const calendarEnd = ref('')
+const calendarDays = ref([])
+const calendarCount = ref(0)
+const habits = ref([])
+const habitsToday = ref('')
+const habitsLoading = ref(false)
+const habitBusyKey = ref(null)
+const habitNewOpen = ref(false)
+const habitNewTitle = ref('')
+const importingKnowledge = ref(false)
 
 let saveTimer = null
 let deleteTimer = null
@@ -60,6 +100,52 @@ const todayISO = computed(() => {
 
 function splitTags(value) {
   return String(value || '').split(',').map((t) => t.trim()).filter(Boolean)
+}
+
+function toLocalInput(value) {
+  if (!value) return ''
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return ''
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function fromLocalInput(value) {
+  if (!value) return null
+  const d = new Date(value)
+  return Number.isNaN(d.getTime()) ? null : d.toISOString()
+}
+
+function recurrenceLabel(rule) {
+  return {
+    daily: '每天', weekly: '每周', monthly: '每月', weekday: '工作日',
+  }[rule] || ''
+}
+
+function formatDateTime(value) {
+  if (!value) return ''
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return ''
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function formatDayLabel(iso) {
+  if (!iso) return ''
+  const today = new Date()
+  const pad = (n) => String(n).padStart(2, '0')
+  const todayIso = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`
+  if (iso === todayIso) return '今天'
+  const d = new Date(iso + 'T00:00:00')
+  if (Number.isNaN(d.getTime())) return iso
+  return `${d.getMonth() + 1}月${d.getDate()}日`
+}
+
+function weekdayLabel(iso) {
+  if (!iso) return ''
+  const d = new Date(iso + 'T00:00:00')
+  if (Number.isNaN(d.getTime())) return ''
+  return ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][d.getDay()]
 }
 
 function noteNumber(note) {
@@ -107,8 +193,11 @@ function applyDraft(note) {
     content: note.content || '',
     tags: note.tags || '',
     pinned: Boolean(note.pinned),
+    remind_at: toLocalInput(note.remind_at),
+    recurrence: note.recurrence || '',
   })
   tagInput.value = ''
+  previewMarkdown.value = false
   dirty.value = false
   lastSavedAt.value = note.updated_at || null
   editVersion += 1
@@ -145,6 +234,8 @@ async function saveCurrent({ silent = false } = {}) {
     content: draft.content,
     tags: draft.tags,
     pinned: draft.pinned,
+    remind_at: fromLocalInput(draft.remind_at),
+    recurrence: draft.recurrence || null,
   }
   if (saveTimer) { clearTimeout(saveTimer); saveTimer = null }
   saving.value = true
@@ -196,7 +287,7 @@ async function createNote() {
   try {
     const data = await api('/api/notes', {
       method: 'POST',
-      body: JSON.stringify({ title: '无标题笔记', content: '', tags: '', pinned: false }),
+      body: JSON.stringify({ title: '无标题笔记', content: '', tags: '', pinned: false, remind_at: null, recurrence: null }),
     })
     notes.value.unshift(data.note)
     selectedId.value = data.note.id
@@ -232,7 +323,7 @@ async function removeCurrentNote() {
       selectedId.value = notes.value[0].id
       applyDraft(notes.value[0])
     } else {
-      Object.assign(draft, { title: '', content: '', tags: '', pinned: false })
+      Object.assign(draft, { title: '', content: '', tags: '', pinned: false, remind_at: '', recurrence: '' })
       lastSavedAt.value = null
     }
     mobilePane.value = notes.value.length ? 'editor' : 'library'
@@ -246,6 +337,30 @@ function togglePin() {
   if (!selectedNote.value) return
   draft.pinned = !draft.pinned
   markDirty()
+}
+
+async function importToKnowledge() {
+  if (!selectedNote.value) return
+  if (dirty.value) await saveCurrent({ silent: true })
+  importingKnowledge.value = true
+  try {
+    const data = await api('/api/knowledge/libraries', { method: 'GET' })
+    const libs = data.libraries || []
+    if (!libs.length) {
+      ui.showToast('还没有知识库，请先在工作区 03 建立资料库')
+      return
+    }
+    const libraryId = libs[0].id
+    const result = await api(`/api/knowledge/libraries/${encodeURIComponent(libraryId)}/from-note`, {
+      method: 'POST',
+      body: JSON.stringify({ note_id: selectedNote.value.id, title: draft.title || undefined }),
+    })
+    ui.showToast(result.created ? '笔记已自动入库到知识库' : '知识库已更新该笔记')
+  } catch (err) {
+    ui.showToast('导入知识库失败：' + err.message)
+  } finally {
+    importingKnowledge.value = false
+  }
 }
 
 function addTag() {
@@ -263,6 +378,135 @@ function removeTag(tag) {
   markDirty()
 }
 
+async function loadReminders() {
+  remindersBusy.value = true
+  try {
+    const data = await api('/api/reminders')
+    reminders.value = data.reminders || []
+    remindersCount.value = data.count || reminders.value.length
+  } catch (err) {
+    ui.showToast('加载提醒失败：' + err.message)
+  } finally {
+    remindersBusy.value = false
+  }
+}
+
+async function syncReminders() {
+  remindersSyncing.value = true
+  try {
+    const data = await api('/api/reminders/sync', { method: 'POST' })
+    ui.showToast(data.enabled ? `已同步 ${data.scheduled || 0} 条提醒` : '提醒调度未启用')
+    await loadReminders()
+  } catch (err) {
+    ui.showToast('同步提醒失败：' + err.message)
+  } finally {
+    remindersSyncing.value = false
+  }
+}
+
+async function loadFiredReminders() {
+  try {
+    const data = await api('/api/reminders/fired?limit=20')
+    remindersFired.value = data.reminders || []
+  } catch {
+    remindersFired.value = []
+  }
+}
+
+async function loadCalendar() {
+  calendarLoading.value = true
+  try {
+    const pad = (n) => String(n).padStart(2, '0')
+    const today = new Date()
+    const start = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 7)
+    const end = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 21)
+    const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+    calendarStart.value = iso(start)
+    calendarEnd.value = iso(end)
+    const params = new URLSearchParams({ start: calendarStart.value, end: calendarEnd.value })
+    const data = await api(`/api/calendar?${params}`)
+    calendarDays.value = data.days || []
+    calendarCount.value = data.count || 0
+  } catch (err) {
+    ui.showToast('加载日历失败：' + err.message)
+  } finally {
+    calendarLoading.value = false
+  }
+}
+
+async function loadHabits() {
+  habitsLoading.value = true
+  try {
+    const data = await api('/api/habits')
+    habits.value = data.habits || []
+    habitsToday.value = data.today || ''
+  } catch (err) {
+    ui.showToast('加载习惯失败：' + err.message)
+  } finally {
+    habitsLoading.value = false
+  }
+}
+
+async function toggleHabit(habit) {
+  if (habitBusyKey.value) return
+  habitBusyKey.value = habit.key
+  try {
+    if (habit.done_today) {
+      await api(`/api/habits/${habit.key}/checkin?day=${toLocalInput(new Date())}`, {
+        method: 'DELETE',
+      })
+      ui.showToast('已取消今日打卡')
+    } else {
+      await api(`/api/habits/${habit.key}/checkin`, {
+        method: 'POST',
+        body: JSON.stringify({ title: habit.title || habit.key, note: '' }),
+      })
+      ui.showToast('打卡成功')
+    }
+    await loadHabits()
+  } catch (err) {
+    ui.showToast('打卡失败：' + err.message)
+  } finally {
+    habitBusyKey.value = null
+  }
+}
+
+async function createHabit() {
+  const title = habitNewTitle.value.trim()
+  if (!title) {
+    ui.showToast('先给习惯起个名字')
+    return
+  }
+  habitBusyKey.value = 'new'
+  try {
+    const key = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'habit'
+    await api(`/api/habits/${key}/checkin`, {
+      method: 'POST',
+      body: JSON.stringify({ title, note: '' }),
+    })
+    habitNewTitle.value = ''
+    habitNewOpen.value = false
+    await loadHabits()
+    ui.showToast('习惯已开始')
+  } catch (err) {
+    ui.showToast('创建习惯失败：' + err.message)
+  } finally {
+    habitBusyKey.value = null
+  }
+}
+
+function reminderKindMeta(item) {
+  if (item.kind === 'note') return { label: '笔记', icon: StickyNote }
+  if (item.kind === 'todo') return { label: '待办', icon: ListTodo }
+  return { label: '提醒', icon: Bell }
+}
+
+function calendarKindMeta(kind) {
+  if (kind === 'note') return { label: '笔记', icon: StickyNote }
+  if (kind === 'todo') return { label: '待办', icon: ListTodo }
+  return { label: '习惯', icon: Flame }
+}
+
 async function loadAll() {
   loading.value = true
   try {
@@ -273,6 +517,8 @@ async function loadAll() {
       selectedId.value = notes.value[0].id
       applyDraft(notes.value[0])
     }
+    await Promise.allSettled([loadReminders(), loadCalendar(), loadHabits()])
+    loadFiredReminders()
   } catch (err) {
     ui.showToast('加载笔记失败：' + err.message)
   } finally {
@@ -292,11 +538,15 @@ async function addTodo() {
         priority: Number(newTodo.priority),
         due_date: newTodo.due_date || null,
         note_id: linkTodoToNote.value ? selectedId.value : null,
+        remind_at: fromLocalInput(newTodo.remind_at),
+        recurrence: newTodo.recurrence || null,
       }),
     })
     todos.value.unshift(data.todo)
     newTodo.title = ''
     newTodo.due_date = ''
+    newTodo.remind_at = ''
+    newTodo.recurrence = ''
     ui.showToast('待办已添加')
   } catch (err) {
     ui.showToast('添加待办失败：' + err.message)
@@ -383,6 +633,8 @@ onBeforeUnmount(() => {
       <div class="notes-topbar-counts">
         <span><strong>{{ notes.length }}</strong> 笔记</span>
         <span><strong>{{ openTodos.length }}</strong> 待办</span>
+        <span><strong>{{ remindersCount }}</strong> 提醒</span>
+        <span><strong>{{ habits.length }}</strong> 习惯</span>
       </div>
       <div class="notes-topbar-status" :class="saveState.cls">
         <span class="notes-status-dot"></span>{{ saveState.text }}
@@ -402,9 +654,18 @@ onBeforeUnmount(() => {
       <button type="button" :class="{ active: mobilePane === 'todos' }" @click="mobilePane = 'todos'">
         <ListTodo :size="15" />待办<span>{{ openTodos.length }}</span>
       </button>
+      <button type="button" :class="{ active: mobilePane === 'reminders' }" @click="mobilePane = 'reminders'">
+        <Bell :size="15" />提醒<span>{{ remindersCount }}</span>
+      </button>
+      <button type="button" :class="{ active: mobilePane === 'calendar' }" @click="mobilePane = 'calendar'">
+        <CalendarRange :size="15" />日历<span>{{ calendarCount }}</span>
+      </button>
+      <button type="button" :class="{ active: mobilePane === 'habits' }" @click="mobilePane = 'habits'">
+        <Flame :size="15" />习惯<span>{{ habits.length }}</span>
+      </button>
     </nav>
 
-    <div class="notes-ws-body">
+    <div class="notes-ws-body" :style="splitStyle">
       <aside class="notes-panel notes-library">
         <div class="notes-panel-head">
           <div>
@@ -460,6 +721,16 @@ onBeforeUnmount(() => {
         </div>
       </aside>
 
+      <button
+        class="split-grip"
+        type="button"
+        aria-label="拖动调整左栏宽度"
+        @pointerdown="startSplitDrag('left', $event)"
+        @dblclick="resetSplit()"
+        @keydown.left.prevent="nudgeSplit('left', -16)"
+        @keydown.right.prevent="nudgeSplit('left', 16)"
+      ><span></span></button>
+
       <main class="notes-panel notes-editor">
         <template v-if="selectedNote">
           <div class="notes-editor-top">
@@ -467,6 +738,10 @@ onBeforeUnmount(() => {
             <div class="notes-editor-actions">
               <button class="notes-icon-action" :class="{ active: draft.pinned }" type="button" :title="draft.pinned ? '取消置顶' : '置顶笔记'" @click="togglePin">
                 <Pin :size="15" :fill="draft.pinned ? 'currentColor' : 'none'" />
+              </button>
+              <button class="notes-icon-action" type="button" title="导入知识库" :disabled="importingKnowledge" @click="importToKnowledge">
+                <LoaderCircle v-if="importingKnowledge" class="spin" :size="15" />
+                <Database v-else :size="15" />
               </button>
               <button class="notes-icon-action danger" :class="{ armed: deleteArmed }" type="button" :title="deleteArmed ? '再次点击确认删除' : '删除笔记'" @click="removeCurrentNote">
                 <Trash2 :size="15" /><span v-if="deleteArmed">确认删除</span>
@@ -481,7 +756,34 @@ onBeforeUnmount(() => {
             </span>
             <input v-model="tagInput" class="notes-tag-input" placeholder="+ 添加标签" maxlength="40" @keydown.enter.prevent="addTag" @blur="addTag">
           </div>
-          <textarea class="notes-content-input" :value="draft.content" placeholder="写点什么。标题之外，这里可以自由展开。" spellcheck="false" @input="draft.content = $event.target.value; markDirty()"></textarea>
+          <div class="notes-remind-row">
+            <label class="notes-remind-field">
+              <Bell :size="12" />
+              <input v-model="draft.remind_at" type="datetime-local" aria-label="提醒时间" @input="markDirty()">
+              <button v-if="draft.remind_at" type="button" title="清除提醒" @click="draft.remind_at = ''; markDirty()"><X :size="11" /></button>
+            </label>
+            <span class="notes-remind-field recurrence">
+              <Repeat :size="12" />
+              <AppSelect
+                v-model="draft.recurrence"
+                :options="recurrenceOptions"
+                aria-label="重复规则"
+                @change="markDirty()"
+              />
+            </span>
+            <span v-if="draft.remind_at || draft.recurrence" class="notes-remind-hint">
+              {{ draft.recurrence ? recurrenceLabel(draft.recurrence) : '' }}{{ draft.remind_at ? ' · ' + formatDateTime(draft.remind_at) : '' }}
+            </span>
+          </div>
+          <div class="notes-content-toolbar">
+            <span>Markdown</span>
+            <div class="notes-content-mode" role="group" aria-label="笔记正文模式">
+              <button type="button" :class="{ active: !previewMarkdown }" :aria-pressed="!previewMarkdown" title="编辑 Markdown" @click="previewMarkdown = false"><Pencil :size="13" /><span>编辑</span></button>
+              <button type="button" :class="{ active: previewMarkdown }" :aria-pressed="previewMarkdown" title="预览 Markdown" @click="previewMarkdown = true"><Eye :size="13" /><span>预览</span></button>
+            </div>
+          </div>
+          <textarea v-if="!previewMarkdown" class="notes-content-input" :value="draft.content" placeholder="写点什么。支持 Markdown 格式。" spellcheck="false" @input="draft.content = $event.target.value; markDirty()"></textarea>
+          <div v-else class="notes-content-preview md" v-html="renderMarkdown(draft.content)"></div>
           <footer class="notes-editor-foot">
             <span>{{ draft.content.length }} 字符</span>
             <span class="notes-foot-sep"></span>
@@ -498,6 +800,16 @@ onBeforeUnmount(() => {
           <button class="btn primary" type="button" @click="createNote"><Plus :size="15" />新建第一篇笔记</button>
         </div>
       </main>
+
+      <button
+        class="split-grip"
+        type="button"
+        aria-label="拖动调整右栏宽度"
+        @pointerdown="startSplitDrag('right', $event)"
+        @dblclick="resetSplit()"
+        @keydown.left.prevent="nudgeSplit('right', 16)"
+        @keydown.right.prevent="nudgeSplit('right', -16)"
+      ><span></span></button>
 
       <aside class="notes-panel notes-todo-rail">
         <div class="notes-todo-head">
@@ -518,15 +830,21 @@ onBeforeUnmount(() => {
             <button type="submit" :disabled="!newTodo.title.trim() || todoBusyId" aria-label="添加待办"><Plus :size="17" /></button>
           </div>
           <div class="notes-todo-controls">
-            <label class="notes-select-wrap">
-              <span class="priority-dot" :class="'p' + newTodo.priority"></span>
-              <select v-model="newTodo.priority" aria-label="优先级">
-                <option :value="2">高优先</option>
-                <option :value="1">普通</option>
-                <option :value="0">低优先</option>
-              </select>
-            </label>
+            <span class="notes-select-wrap">
+              <AppSelect v-model="newTodo.priority" :options="priorityOptions" aria-label="优先级" />
+            </span>
             <label class="notes-date-wrap"><CalendarDays :size="12" /><input v-model="newTodo.due_date" type="date" :min="todayISO" aria-label="截止日期"></label>
+          </div>
+          <div class="notes-todo-remind">
+            <label class="notes-remind-field">
+              <Bell :size="12" />
+              <input v-model="newTodo.remind_at" type="datetime-local" aria-label="待办提醒时间">
+              <button v-if="newTodo.remind_at" type="button" title="清除提醒" @click="newTodo.remind_at = ''"><X :size="11" /></button>
+            </label>
+            <span class="notes-remind-field recurrence">
+              <Repeat :size="12" />
+              <AppSelect v-model="newTodo.recurrence" :options="recurrenceOptions" aria-label="待办重复规则" />
+            </span>
           </div>
           <button v-if="selectedNote" class="notes-link-toggle" :class="{ active: linkTodoToNote }" type="button" @click="linkTodoToNote = !linkTodoToNote">
             <Link2 :size="12" />{{ linkTodoToNote ? '关联当前笔记' : '不关联笔记' }}
@@ -546,6 +864,8 @@ onBeforeUnmount(() => {
                 <div class="notes-todo-meta">
                   <span class="priority-dot" :class="'p' + todo.priority"></span>
                   <span v-if="dueMeta(todo)" class="notes-due" :class="{ overdue: dueMeta(todo).overdue }">{{ dueMeta(todo).text }}</span>
+                  <span v-if="todo.remind_at" class="notes-due"><Bell :size="10" />{{ formatDateTime(todo.remind_at) }}</span>
+                  <span v-if="todo.recurrence" class="notes-due"><Repeat :size="10" />{{ recurrenceLabel(todo.recurrence) }}</span>
                   <button v-if="todo.note_id && todoNoteTitle(todo.note_id)" class="notes-todo-link" type="button" @click="jumpToNote(todo.note_id)"><Link2 :size="10" />{{ todoNoteTitle(todo.note_id) }}</button>
                 </div>
               </div>
@@ -562,6 +882,121 @@ onBeforeUnmount(() => {
           </template>
         </div>
         <div class="notes-todo-foot"><span>每日推进一点，比突击更可靠</span><span class="notes-foot-spacer"></span><span>{{ todos.length }} 项</span></div>
+      </aside>
+
+      <aside class="notes-panel notes-reminder-rail">
+        <div class="notes-reminder-head">
+          <div class="notes-panel-head">
+            <div>
+              <span class="notes-label">ALERTS</span>
+              <h2>提醒</h2>
+            </div>
+            <span class="notes-count">{{ remindersCount }}</span>
+          </div>
+          <div class="notes-reminder-actions">
+            <button class="notes-sync-btn" type="button" :disabled="remindersSyncing" @click="syncReminders">
+              <RefreshCw :class="{ 'notes-spin': remindersSyncing }" :size="12" />{{ remindersSyncing ? '同步中' : '同步提醒' }}
+            </button>
+          </div>
+        </div>
+        <div class="notes-reminder-scroll">
+          <div v-if="remindersBusy" class="notes-loading"><span class="spin">◌</span> 载入提醒</div>
+          <div v-else-if="!reminders.length" class="notes-todo-empty">
+            <Bell :size="20" /><span>没有待触发的提醒</span><small>在笔记或待办里设定时间</small>
+          </div>
+          <article v-for="item in reminders" :key="item.kind + item.id + item.remind_at" class="notes-reminder-item" :class="{ overdue: item.overdue }">
+            <span class="notes-reminder-icon"><component :is="reminderKindMeta(item).icon" :size="13" /></span>
+            <div class="notes-reminder-copy">
+              <strong>{{ item.title }}</strong>
+              <small>{{ reminderKindMeta(item).label }} · {{ formatDateTime(item.remind_at) }}{{ item.recurrence ? ' · ' + recurrenceLabel(item.recurrence) : '' }}</small>
+              <span v-if="item.overdue" class="notes-reminder-overdue">已过期</span>
+            </div>
+          </article>
+        </div>
+        <div class="notes-reminder-fired">
+          <div class="notes-reminder-fired-head"><span><CheckCheck :size="12" />最近触发</span><button type="button" @click="loadFiredReminders"><RefreshCw :size="11" /></button></div>
+          <div v-if="!remindersFired.length" class="notes-reminder-fired-empty">暂无触发记录</div>
+          <article v-for="(item, index) in remindersFired" :key="index" class="notes-reminder-fired-item">
+            <Check :size="11" />
+            <span>{{ item.title }}</span>
+            <small>{{ formatDateTime(item.fired_at || item.created_at) }}</small>
+          </article>
+        </div>
+      </aside>
+
+      <aside class="notes-panel notes-calendar-rail">
+        <div class="notes-reminder-head">
+          <div class="notes-panel-head">
+            <div>
+              <span class="notes-label">TIMELINE</span>
+              <h2>日历</h2>
+            </div>
+            <span class="notes-count">{{ calendarCount }}</span>
+          </div>
+          <div class="notes-reminder-actions">
+            <button class="notes-sync-btn" type="button" :disabled="calendarLoading" @click="loadCalendar">
+              <RefreshCw :class="{ 'notes-spin': calendarLoading }" :size="12" />刷新
+            </button>
+          </div>
+        </div>
+        <div class="notes-calendar-scroll">
+          <div v-if="calendarLoading" class="notes-loading"><span class="spin">◌</span> 载入日历</div>
+          <div v-else-if="!calendarDays.length" class="notes-todo-empty">
+            <CalendarRange :size="20" /><span>近两周没有日程</span><small>笔记提醒、待办截止与打卡都会出现在这里</small>
+          </div>
+          <template v-for="day in calendarDays" :key="day.date">
+            <div class="notes-calendar-day-head">
+              <span>{{ formatDayLabel(day.date) }}</span>
+              <small>{{ weekdayLabel(day.date) }}</small>
+            </div>
+            <article v-for="item in day.items" :key="item.kind + item.id + item.at" class="notes-calendar-item" :class="item.kind">
+              <span class="notes-calendar-icon"><component :is="calendarKindMeta(item.kind).icon" :size="12" /></span>
+              <div class="notes-calendar-copy">
+                <strong>{{ item.title }}</strong>
+                <small>{{ calendarKindMeta(item.kind).label }}{{ item.all_day ? ' · 全天' : ' · ' + formatDateTime(item.at) }}</small>
+              </div>
+              <span v-if="item.done" class="notes-calendar-done"><Check :size="11" /></span>
+            </article>
+          </template>
+        </div>
+      </aside>
+
+      <aside class="notes-panel notes-habit-rail">
+        <div class="notes-reminder-head">
+          <div class="notes-panel-head">
+            <div>
+              <span class="notes-label">STREAKS</span>
+              <h2>习惯打卡</h2>
+            </div>
+            <span class="notes-count">{{ habits.length }}</span>
+          </div>
+          <div class="notes-reminder-actions">
+            <button class="notes-sync-btn" type="button" :disabled="habitBusyKey" @click="habitNewOpen = !habitNewOpen">
+              <Plus :size="12" />{{ habitNewOpen ? '收起' : '新习惯' }}
+            </button>
+          </div>
+        </div>
+        <form v-if="habitNewOpen" class="notes-habit-form" @submit.prevent="createHabit">
+          <input v-model="habitNewTitle" maxlength="80" placeholder="例如：喝水、阅读、锻炼" aria-label="新习惯名称">
+          <button type="submit" :disabled="!habitNewTitle.trim() || habitBusyKey" aria-label="开始习惯"><Plus :size="14" /></button>
+        </form>
+        <div class="notes-habit-scroll">
+          <div v-if="habitsLoading" class="notes-loading"><span class="spin">◌</span> 载入习惯</div>
+          <div v-else-if="!habits.length" class="notes-todo-empty">
+            <Flame :size="20" /><span>还没有习惯</span><small>从今天打卡开始，连续记录</small>
+          </div>
+          <article v-for="habit in habits" :key="habit.key" class="notes-habit-item" :class="{ busy: habitBusyKey === habit.key }">
+            <button class="notes-check" :class="{ checked: habit.done_today }" type="button" :aria-label="habit.done_today ? '取消今日打卡' : '今日打卡'" @click="toggleHabit(habit)">
+              <Check v-if="habit.done_today" :size="12" />
+            </button>
+            <div class="notes-habit-copy">
+              <strong>{{ habit.title }}</strong>
+              <small>连续 {{ habit.streak }} 天 · 共 {{ habit.total }} 次</small>
+            </div>
+            <span class="notes-habit-flame" :class="{ lit: habit.done_today }"><Flame :size="13" /></span>
+          </article>
+        </div>
+        <div class="notes-todo-foot"><span>按 UTC 自然日记录</span><span class="notes-foot-spacer"></span><span>{{ habits.filter((h) => h.done_today).length }} 今日已打卡</span></div>
       </aside>
     </div>
   </div>

@@ -1,0 +1,422 @@
+{
+  "mode": "full",
+  "blocks": [
+    {
+      "kind": "equal",
+      "old_range": [
+        0,
+        1
+      ],
+      "new_range": [
+        0,
+        1
+      ],
+      "omitted_lines": 1
+    },
+    {
+      "kind": "replace",
+      "old_range": [
+        1,
+        2
+      ],
+      "new_range": [
+        1,
+        2
+      ],
+      "old_start": 1,
+      "new_start": 1,
+      "old_text": "旧内容0",
+      "new_text": "新内容0被改写得更长一些",
+      "segments": [
+        {
+          "text": "新",
+          "changed": true
+        },
+        {
+          "text": "内容0",
+          "changed": false
+        },
+        {
+          "text": "被改写得更长一些",
+          "changed": true
+        }
+      ]
+    },
+    {
+      "kind": "equal",
+      "old_range": [
+        2,
+        3
+      ],
+      "new_range": [
+        2,
+        3
+      ],
+      "omitted_lines": 1
+    },
+    {
+      "kind": "replace",
+      "old_range": [
+        3,
+        4
+      ],
+      "new_range": [
+        3,
+        4
+      ],
+      "old_start": 3,
+      "new_start": 3,
+      "old_text": "旧内容1",
+      "new_text": "新内容1被改写得更长一些",
+      "segments": [
+        {
+          "text": "新",
+          "changed": true
+        },
+        {
+          "text": "内容1",
+          "changed": false
+        },
+        {
+          "text": "被改写得更长一些",
+          "changed": true
+        }
+      ]
+    },
+    {
+      "kind": "equal",
+      "old_range": [
+        4,
+        5
+      ],
+      "new_range": [
+        4,
+        5
+      ],
+      "omitted_lines": 1
+    },
+    {
+      "kind": "replace",
+      "old_range": [
+        5,
+        6
+      ],
+      "new_range": [
+        5,
+        6
+      ],
+      "old_start": 5,
+      "new_start": 5,
+      "old_text": "旧内容2",
+      "new_text": "新内容2被改写得更长一些",
+      "segments": [
+        {
+          "text": "新",
+          "changed": true
+        },
+        {
+          "text": "内容2",
+          "changed": false
+        },
+        {
+          "text": "被改写得更长一些",
+          "changed": true
+        }
+      ]
+    },
+    {
+      "kind": "equal",
+      "old_range": [
+        6,
+        7
+      ],
+      "new_range": [
+        6,
+        7
+      ],
+      "omitted_lines": 1
+    },
+    {
+      "kind": "replace",
+      "old_range": [
+        7,
+        8
+      ],
+      "new_range": [
+        7,
+        8
+      ],
+      "old_start": 7,
+      "new_start": 7,
+      "old_text": "旧内容3",
+      "new_text": "新内容3被改写得更长一些",
+      "segments": [
+        {
+          "text": "新",
+          "changed": true
+        },
+        {
+          "text": "内容3",
+          "changed": false
+        },
+        {
+          "text": "被改写得更长一些",
+          "changed": true
+        }
+      ]
+    },
+    {
+      "kind": "equal",
+      "old_range": [
+        8,
+        9
+      ],
+      "new_range": [
+        8,
+        9
+      ],
+      "omitted_lines": 1
+    },
+    {
+      "kind": "replace",
+      "old_range": [
+        9,
+        10
+      ],
+      "new_range": [
+        9,
+        10
+      ],
+      "old_start": 9,
+      "new_start": 9,
+      "old_text": "旧内容4",
+      "new_text": "新内容4被改写得更长一些",
+      "segments": [
+        {
+          "text": "新",
+          "changed": true
+        },
+        {
+          "text": "内容4",
+          "changed": false
+        },
+        {
+          "text": "被改写得更长一些",
+          "changed": true
+        }
+      ]
+    },
+    {
+      "kind": "equal",
+      "old_range": [
+        10,
+        11
+      ],
+      "new_range": [
+        10,
+        11
+      ],
+      "omitted_lines": 1
+    },
+    {
+      "kind": "replace",
+      "old_range": [
+        11,
+        12
+      ],
+      "new_range": [
+        11,
+        12
+      ],
+      "old_start": 11,
+      "new_start": 11,
+      "old_text": "旧内容5",
+      "new_text": "新内容5被改写得更长一些",
+      "segments": [
+        {
+          "text": "新",
+          "changed": true
+        },
+        {
+          "text": "内容5",
+          "changed": false
+        },
+        {
+          "text": "被改写得更长一些",
+          "changed": true
+        }
+      ]
+    },
+    {
+      "kind": "equal",
+      "old_range": [
+        12,
+        13
+      ],
+      "new_range": [
+        12,
+        13
+      ],
+      "omitted_lines": 1
+    },
+    {
+      "kind": "replace",
+      "old_range": [
+        13,
+        14
+      ],
+      "new_range": [
+        13,
+        14
+      ],
+      "old_start": 13,
+      "new_start": 13,
+      "old_text": "旧内容6",
+      "new_text": "新内容6被改写得更长一些",
+      "segments": [
+        {
+          "text": "新",
+          "changed": true
+        },
+        {
+          "text": "内容6",
+          "changed": false
+        },
+        {
+          "text": "被改写得更长一些",
+          "changed": true
+        }
+      ]
+    },
+    {
+      "kind": "equal",
+      "old_range": [
+        14,
+        15
+      ],
+      "new_range": [
+        14,
+        15
+      ],
+      "omitted_lines": 1
+    },
+    {
+      "kind": "replace",
+      "old_range": [
+        15,
+        16
+      ],
+      "new_range": [
+        15,
+        16
+      ],
+      "old_start": 15,
+      "new_start": 15,
+      "old_text": "旧内容7",
+      "new_text": "新内容7被改写得更长一些",
+      "segments": [
+        {
+          "text": "新",
+          "changed": true
+        },
+        {
+          "text": "内容7",
+          "changed": false
+        },
+        {
+          "text": "被改写得更长一些",
+          "changed": true
+        }
+      ]
+    },
+    {
+      "kind": "equal",
+      "old_range": [
+        16,
+        17
+      ],
+      "new_range": [
+        16,
+        17
+      ],
+      "omitted_lines": 1
+    },
+    {
+      "kind": "replace",
+      "old_range": [
+        17,
+        18
+      ],
+      "new_range": [
+        17,
+        18
+      ],
+      "old_start": 17,
+      "new_start": 17,
+      "old_text": "旧内容8",
+      "new_text": "新内容8被改写得更长一些",
+      "segments": [
+        {
+          "text": "新",
+          "changed": true
+        },
+        {
+          "text": "内容8",
+          "changed": false
+        },
+        {
+          "text": "被改写得更长一些",
+          "changed": true
+        }
+      ]
+    },
+    {
+      "kind": "equal",
+      "old_range": [
+        18,
+        19
+      ],
+      "new_range": [
+        18,
+        19
+      ],
+      "omitted_lines": 1
+    },
+    {
+      "kind": "replace",
+      "old_range": [
+        19,
+        20
+      ],
+      "new_range": [
+        19,
+        20
+      ],
+      "old_start": 19,
+      "new_start": 19,
+      "old_text": "旧内容9",
+      "new_text": "新内容9被改写得更长一些",
+      "segments": [
+        {
+          "text": "新",
+          "changed": true
+        },
+        {
+          "text": "内容9",
+          "changed": false
+        },
+        {
+          "text": "被改写得更长一些",
+          "changed": true
+        }
+      ]
+    }
+  ],
+  "stats": {
+    "changed_blocks": 10,
+    "added_chars": 120,
+    "removed_chars": 40,
+    "old_lines": 39,
+    "new_lines": 39
+  }
+}

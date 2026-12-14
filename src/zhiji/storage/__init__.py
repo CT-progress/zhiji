@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from zhiji.storage.agent_repository import (
+    AgentRunRepository,
+    AgentStepRepository,
+    ToolInvocationRepository,
+    invocation_to_dict,
+    run_to_dict,
+    step_to_dict,
+)
 from zhiji.storage.config_repository import ConfigRepository
 from zhiji.storage.credential_repository import CredentialRepository
 from zhiji.storage.db import (
@@ -25,6 +33,8 @@ from zhiji.storage.tables import (
     CREDENTIAL_EXPIRED,
     CREDENTIAL_UNSET,
     SETTINGS_ROW_ID,
+    AgentRunRow,
+    AgentStepRow,
     AppSettingsRow,
     Base,
     ConversationMessageRow,
@@ -32,6 +42,7 @@ from zhiji.storage.tables import (
     DocRow,
     KnowledgeChunkRow,
     KnowledgeDocumentRow,
+    KnowledgeImportRow,
     KnowledgeLibraryRow,
     LLMCredentialRow,
     MediaArtifactRow,
@@ -41,6 +52,7 @@ from zhiji.storage.tables import (
     PlatformCredentialRow,
     TaskRow,
     TodoRow,
+    ToolInvocationRow,
     UserRow,
 )
 from zhiji.storage.user_repository import UserRepository
@@ -53,6 +65,10 @@ __all__ = [
     "DEFAULT_DB_RELATIVE",
     "SETTINGS_ROW_ID",
     "TERMINAL_STATUSES",
+    "AgentRunRepository",
+    "AgentRunRow",
+    "AgentStepRepository",
+    "AgentStepRow",
     "AppSettingsRow",
     "Base",
     "ConfigRepository",
@@ -64,6 +80,7 @@ __all__ = [
     "DocRow",
     "KnowledgeChunkRow",
     "KnowledgeDocumentRow",
+    "KnowledgeImportRow",
     "KnowledgeLibraryRow",
     "KnowledgeRepository",
     "LLMCredentialRow",
@@ -79,11 +96,16 @@ __all__ = [
     "TaskRow",
     "TodoRepository",
     "TodoRow",
+    "ToolInvocationRepository",
+    "ToolInvocationRow",
     "UserRepository",
     "UserRow",
     "create_database_engine",
     "default_database_url",
     "get_database",
+    "invocation_to_dict",
     "lock_for_key",
     "reset_database",
+    "run_to_dict",
+    "step_to_dict",
 ]

@@ -4,11 +4,21 @@ import {
   ArrowLeft, AudioLines, Check, CircleAlert, CircleStop, Clock3, Download,
   FileAudio, FileText, Film, Image as ImageIcon, Images, LoaderCircle, Pencil,
   RefreshCw, Scissors, Search, Sparkles, Trash2, Upload, Video, X,
+  RotateCw, Expand, Layers, Play,
 } from 'lucide-vue-next'
 import { api } from '../lib/api.js'
+import AppSelect from '../components/AppSelect.vue'
+import { useSplit } from '../lib/useSplit.js'
 import { useUiStore } from '../stores/ui.js'
 
 const ui = useUiStore()
+
+const {
+  style: splitStyle,
+  startDrag: startSplitDrag,
+  reset: resetSplit,
+  nudge: nudgeSplit,
+} = useSplit('media', { left: 248, right: 320, minLeft: 190, maxLeft: 360, minRight: 260, maxRight: 480 })
 const media = ref([])
 const detail = ref(null)
 const stats = reactive({
@@ -44,6 +54,31 @@ const subtitlePreview = reactive({
   artifact: null, text: '', loading: false, error: '',
 })
 const artifactPreview = ref(null)
+const formatOptions = [
+  { value: 'mp4', label: 'MP4', hint: 'H.264 / AAC，兼容性最好' },
+  { value: 'webm', label: 'WebM', hint: '体积更小，网页优先' },
+]
+const transcodeFormat = ref('mp4')
+const rotateDegrees = ref(90)
+const resizeWidth = ref(0)
+const resizeHeight = ref(0)
+const batchOpen = ref(false)
+const batchSelected = ref([])
+const batchAction = ref('transcode')
+const batchFormat = ref('mp4')
+const batchDegrees = ref(90)
+const batchWidth = ref(0)
+const batchHeight = ref(0)
+const batchSubmitting = ref(false)
+const batchId = ref(null)
+const batchTasks = ref([])
+const batchSummary = ref(null)
+const batchPolling = ref(null)
+const batchError = ref('')
+const activeAction = ref('transcode')
+const allBatchSelected = computed(
+  () => media.value.length > 0 && media.value.every((item) => batchSelected.value.includes(item.id)),
+)
 
 let pollTimer = null
 let searchTimer = null
@@ -86,13 +121,22 @@ const actionMeta = {
     index: '01', label: '提取音轨', short: '转成可复用的 MP3', icon: FileAudio,
   },
   transcode: {
-    index: '02', label: '转码 MP4', short: 'H.264 + AAC 兼容输出', icon: Film,
+    index: '02', label: '转码视频', short: 'H.264 / WebM 兼容输出', icon: Film,
   },
   trim: {
     index: '03', label: '裁剪片段', short: '按秒截取音视频', icon: Scissors,
   },
   transcribe: {
     index: '04', label: '生成字幕', short: '可选 ASR 输出 SRT', icon: Sparkles,
+  },
+  rotate: {
+    index: '05', label: '旋转图片', short: '按角度重写位图', icon: RotateCw,
+  },
+  grayscale: {
+    index: '06', label: '黑白滤镜', short: '转为灰度位图', icon: ImageIcon,
+  },
+  resize: {
+    index: '07', label: '缩放图片', short: '指定像素尺寸重排', icon: Expand,
   },
 }
 
@@ -164,7 +208,8 @@ function statusLabel(status) {
 
 function taskLabel(task) {
   return {
-    'media.extract_audio': '提取音轨', 'media.transcode': '转码 MP4',
+    'media.extract_audio': '提取音轨', 'media.transcode': '转码视频',
+  'media.rotate': '旋转图片', 'media.grayscale': '黑白滤镜', 'media.resize': '缩放图片',
     'media.trim': '裁剪片段', 'media.transcribe': '生成字幕',
   }[task?.type] || '媒体处理'
 }
@@ -197,7 +242,10 @@ function capability(action) {
     }
   }
   if (action === 'transcode' && item.media_type !== 'video') {
-    return { ok: false, reason: '仅视频支持 MP4 转码' }
+    return { ok: false, reason: '仅视频支持转码' }
+  }
+  if ((action === 'rotate' || action === 'grayscale' || action === 'resize') && item.media_type !== 'image') {
+    return { ok: false, reason: '该操作仅支持图片素材' }
   }
   if (action === 'trim' && item.media_type === 'image') {
     return { ok: false, reason: '图片不支持时间裁剪' }
@@ -361,6 +409,11 @@ async function deleteSelectedMedia() {
   }
 }
 
+function selectAction(action) {
+  activeAction.value = action
+  runAction(action)
+}
+
 async function runAction(action) {
   const item = selectedMedia.value
   const check = capability(action)
@@ -369,6 +422,22 @@ async function runAction(action) {
     return
   }
   const body = { action }
+  if (action === 'transcode') {
+    body.format = transcodeFormat.value
+  }
+  if (action === 'rotate') {
+    body.degrees = Number(rotateDegrees.value) || 90
+  }
+  if (action === 'resize') {
+    const w = Number(resizeWidth.value)
+    const h = Number(resizeHeight.value)
+    if (!w || !h) {
+      ui.showToast('缩放需要宽度与高度')
+      return
+    }
+    body.width = w
+    body.height = h
+  }
   if (action === 'trim') {
     const start = Number(trimDraft.start || 0)
     const end = trimDraft.end === '' ? null : Number(trimDraft.end)
@@ -396,6 +465,102 @@ async function runAction(action) {
     if (window.matchMedia('(max-width: 920px)').matches) mobilePane.value = 'processing'
   } catch (error) {
     showError(error)
+  }
+}
+
+function openBatch() {
+  batchOpen.value = true
+}
+
+function closeBatch() {
+  batchOpen.value = false
+  if (batchPolling.value) {
+    clearInterval(batchPolling.value)
+    batchPolling.value = null
+  }
+}
+
+function toggleBatchAll() {
+  if (allBatchSelected.value) batchSelected.value = []
+  else batchSelected.value = media.value.map((item) => item.id)
+}
+
+function toggleBatchSelection(mediaId) {
+  const index = batchSelected.value.indexOf(mediaId)
+  if (index >= 0) batchSelected.value.splice(index, 1)
+  else batchSelected.value.push(mediaId)
+}
+
+async function submitMediaBatch() {
+  if (!batchSelected.value.length) {
+    ui.showToast('请至少选择一个媒体')
+    return
+  }
+  const body = { media_ids: batchSelected.value, action: batchAction.value }
+  if (batchAction.value === 'transcode') body.format = batchFormat.value
+  if (batchAction.value === 'rotate') body.degrees = Number(batchDegrees.value) || 90
+  if (batchAction.value === 'resize') {
+    const w = Number(batchWidth.value)
+    const h = Number(batchHeight.value)
+    if (!w || !h) { ui.showToast('缩放需要宽度与高度'); return }
+    body.width = w
+    body.height = h
+  }
+  batchSubmitting.value = true
+  batchError.value = ''
+  try {
+    const data = await api('/api/media/batch', { method: 'POST', body: JSON.stringify(body) })
+    batchId.value = data.batch_id
+    batchTasks.value = data.tasks || []
+    batchSummary.value = data.summary || null
+    ui.showToast(`已提交 ${(data.tasks || []).length} 个处理任务`)
+    await pollMediaBatch(data.batch_id)
+  } catch (err) {
+    batchError.value = err.message
+    ui.showToast('批处理提交失败：' + err.message)
+  } finally {
+    batchSubmitting.value = false
+  }
+}
+
+async function pollMediaBatch(id) {
+  if (batchPolling.value) clearInterval(batchPolling.value)
+  const tick = async () => {
+    try {
+      const data = await api(`/api/media/batches/${encodeURIComponent(id)}`)
+      batchTasks.value = data.tasks || []
+      batchSummary.value = data.summary || null
+      const running = batchSummary.value && (batchSummary.value.pending > 0 || batchSummary.value.running > 0)
+      if (!running && batchSummary.value) {
+        if (batchPolling.value) { clearInterval(batchPolling.value); batchPolling.value = null }
+      }
+    } catch {
+      if (batchPolling.value) { clearInterval(batchPolling.value); batchPolling.value = null }
+    }
+  }
+  batchPolling.value = setInterval(tick, 1500)
+  tick()
+}
+
+async function retryMediaBatch() {
+  if (!batchId.value) return
+  try {
+    await api(`/api/media/batches/${encodeURIComponent(batchId.value)}/run`, { method: 'POST' })
+    ui.showToast('已重新调度失败任务')
+    await pollMediaBatch(batchId.value)
+  } catch (err) {
+    ui.showToast('重试失败：' + err.message)
+  }
+}
+
+async function deleteMediaBatchArtifacts() {
+  if (!batchId.value) return
+  try {
+    const data = await api(`/api/media/batches/${encodeURIComponent(batchId.value)}/artifacts`, { method: 'DELETE' })
+    ui.showToast(`已删除 ${data.count || 0} 个产物`)
+    await loadDetail(selectedId.value)
+  } catch (err) {
+    ui.showToast('删除产物失败：' + err.message)
   }
 }
 
@@ -624,6 +789,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   clearInterval(pollTimer)
+  if (batchPolling.value) clearInterval(batchPolling.value)
   clearTimeout(searchTimer)
   clearTimeout(deleteTimer.value)
   clearTimeout(artifactDeleteTimer.value)
@@ -685,7 +851,7 @@ onBeforeUnmount(() => {
       </button>
     </nav>
 
-    <div class="media-body">
+    <div class="media-body" :style="splitStyle">
       <aside class="media-library">
         <div class="media-pane-head">
           <div><span>媒体库索引</span><small>LIBRARY INDEX</small></div>
@@ -761,7 +927,18 @@ onBeforeUnmount(() => {
         </button>
       </aside>
 
+            <button
+        class="split-grip"
+        type="button"
+        aria-label="拖动调整左栏宽度"
+        @pointerdown="startSplitDrag('left', $event)"
+        @dblclick="resetSplit()"
+        @keydown.left.prevent="nudgeSplit('left', -16)"
+        @keydown.right.prevent="nudgeSplit('left', 16)"
+      ><span></span></button>
+
       <section class="media-canvas">
+
         <div v-if="selectedMedia" class="media-canvas-inner">
           <div class="media-canvas-head">
             <div class="media-canvas-heading">
@@ -861,11 +1038,24 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
+            <button
+      class="split-grip"
+      type="button"
+      aria-label="拖动调整右栏宽度"
+      @pointerdown="startSplitDrag('right', $event)"
+      @dblclick="resetSplit()"
+      @keydown.left.prevent="nudgeSplit('right', 16)"
+      @keydown.right.prevent="nudgeSplit('right', -16)"
+      ><span></span></button>
+
       <aside class="media-rail">
         <div class="media-pane-head">
           <div><span>处理与产物轨道</span><small>PROCESSING TRACK</small></div>
           <b>{{ tasks.length + artifacts.length }}</b>
         </div>
+        <button class="media-batch-trigger" type="button" @click="openBatch()">
+          <Layers :size="13" /><span>批量处理</span>
+        </button>
 
         <section class="media-rail-section">
           <div class="media-rail-title"><span>处理动作</span><small>PYAV PIPELINE</small></div>
@@ -876,7 +1066,7 @@ onBeforeUnmount(() => {
               type="button"
               :class="{ disabled: !capability(action).ok }"
               :title="capability(action).reason || meta.short"
-              @click="runAction(action)"
+              @click="selectAction(action)"
             >
               <span class="media-action-index">{{ meta.index }}</span>
               <span class="media-action-copy">
@@ -893,6 +1083,25 @@ onBeforeUnmount(() => {
               <label><span>开始 / 秒</span><input v-model="trimDraft.start" type="number" min="0" step="0.1"></label>
               <span>→</span>
               <label><span>结束 / 秒</span><input v-model="trimDraft.end" type="number" min="0" step="0.1" placeholder="结尾"></label>
+            </div>
+          </div>
+
+          <div class="media-action-params" :class="{ disabled: !capability(activeAction).ok }">
+            <div class="media-trim-head"><Layers :size="13" /><span>参数设置</span><small>{{ activeAction.toUpperCase() }}</small></div>
+            <div v-if="activeAction === 'transcode'" class="media-param-grid">
+              <label><span>输出封装</span>
+                <AppSelect v-model="transcodeFormat" :options="formatOptions" aria-label="输出封装" />
+              </label>
+            </div>
+            <div v-else-if="activeAction === 'rotate'" class="media-param-grid">
+              <label><span>旋转角度</span>
+                <input v-model="rotateDegrees" type="number" min="0" max="360" step="90">
+              </label>
+              <div class="media-param-hint">90° / 180° / 270°</div>
+            </div>
+            <div v-else-if="activeAction === 'resize'" class="media-param-grid">
+              <label><span>宽度 / px</span><input v-model="resizeWidth" type="number" min="1" placeholder="0"></label>
+              <label><span>高度 / px</span><input v-model="resizeHeight" type="number" min="1" placeholder="0"></label>
             </div>
           </div>
         </section>
@@ -986,6 +1195,104 @@ onBeforeUnmount(() => {
         <strong>把素材放到媒体库</strong>
         <p>图片 · 音频 · 视频</p>
         <small>上传队列会逐个处理，并显示真实进度</small>
+      </div>
+    </div>
+
+    <div v-if="batchOpen" class="media-batch-overlay" @click.self="closeBatch()">
+      <div class="media-batch-panel" role="dialog" aria-modal="true" aria-label="批量处理">
+        <div class="media-batch-head">
+          <span><Layers :size="14" />批量处理</span>
+          <button type="button" aria-label="关闭批量处理" @click="closeBatch()"><X :size="14" /></button>
+        </div>
+
+        <div class="media-batch-select">
+          <div class="media-batch-select-head">
+            <label class="media-batch-checkall">
+              <input type="checkbox" :checked="allBatchSelected" @change="toggleBatchAll()" />
+              <span>全选 / 反选</span>
+            </label>
+            <small>{{ batchSelected.length }} / {{ media.length }}</small>
+          </div>
+          <div class="media-batch-items">
+            <label v-for="item in media" :key="item.id" class="media-batch-item" :class="{ selected: batchSelected.includes(item.id) }">
+              <input type="checkbox" :checked="batchSelected.includes(item.id)" @change="toggleBatchSelection(item.id)" />
+              <component :is="mediaIcon(item.media_type)" :size="14" />
+              <span>{{ item.title }}</span>
+              <small>{{ mediaTypeLabel(item.media_type) }}</small>
+            </label>
+            <div v-if="!media.length" class="media-rail-empty"><Clock3 :size="14" />暂无可选素材</div>
+          </div>
+        </div>
+
+        <div class="media-batch-actions">
+          <div class="media-batch-action-grid">
+            <button
+              v-for="(meta, action) in actionMeta"
+              :key="action"
+              type="button"
+              :class="{ active: batchAction === action }"
+              @click="batchAction = action"
+            >
+              <span class="media-action-index">{{ meta.index }}</span>
+              <span class="media-action-copy">
+                <strong>{{ meta.label }}</strong>
+                <small>{{ meta.short }}</small>
+              </span>
+              <component :is="meta.icon" :size="15" />
+            </button>
+          </div>
+
+          <div class="media-batch-params">
+            <div v-if="batchAction === 'transcode'" class="media-param-grid">
+              <label><span>输出封装</span>
+                <AppSelect v-model="batchFormat" :options="formatOptions" aria-label="输出封装" />
+              </label>
+            </div>
+            <div v-else-if="batchAction === 'rotate'" class="media-param-grid">
+              <label><span>旋转角度</span>
+                <input v-model="batchDegrees" type="number" min="0" max="360" step="90">
+              </label>
+            </div>
+            <div v-else-if="batchAction === 'resize'" class="media-param-grid">
+              <label><span>宽度 / px</span><input v-model="batchWidth" type="number" min="1" placeholder="0"></label>
+              <label><span>高度 / px</span><input v-model="batchHeight" type="number" min="1" placeholder="0"></label>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="batchError" class="media-batch-error">{{ batchError }}</div>
+
+        <div class="media-batch-foot">
+          <button class="media-batch-submit" type="button" :disabled="batchSubmitting || !batchSelected.length" @click="submitMediaBatch()">
+            <LoaderCircle v-if="batchSubmitting" class="media-spin" :size="14" />
+            <Layers v-else :size="14" />
+            {{ batchSubmitting ? '提交中…' : '提交批量任务' }}
+          </button>
+          <button v-if="batchId" class="media-batch-retry" type="button" @click="retryMediaBatch()">重试失败</button>
+          <button v-if="batchId" class="media-batch-cleanup" type="button" @click="deleteMediaBatchArtifacts()">删除产物</button>
+        </div>
+
+        <div v-if="batchTasks.length" class="media-batch-tasks">
+          <div class="media-rail-title"><span>任务状态</span><small>{{ batchTasks.length }} TASKS</small></div>
+          <article v-for="task in batchTasks" :key="task.id" class="media-task-row" :class="task.status">
+            <span class="media-task-status"><LoaderCircle v-if="taskIsActive(task)" class="media-spin" :size="12" /><Check v-else-if="task.status === 'succeeded'" :size="12" /><CircleAlert v-else-if="task.status === 'failed'" :size="12" /><CircleStop v-else :size="12" /></span>
+            <div class="media-task-copy">
+              <strong>{{ taskLabel(task) }}</strong>
+              <small>{{ statusLabel(task.status) }}</small>
+              <div v-if="taskIsActive(task)" class="media-task-progress"><i :style="{ width: `${taskProgress(task)}%` }"></i></div>
+              <p v-if="task.error">{{ task.error }}</p>
+            </div>
+          </article>
+        </div>
+
+        <div v-if="batchSummary" class="media-batch-summary">
+          <span>总计 {{ batchSummary.total }}</span>
+          <span>待定 {{ batchSummary.pending }}</span>
+          <span>运行 {{ batchSummary.running }}</span>
+          <span>成功 {{ batchSummary.succeeded }}</span>
+          <span>失败 {{ batchSummary.failed }}</span>
+          <span>取消 {{ batchSummary.cancelled }}</span>
+        </div>
       </div>
     </div>
 

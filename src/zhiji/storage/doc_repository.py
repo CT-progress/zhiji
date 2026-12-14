@@ -40,6 +40,7 @@ def doc_to_dict(row: DocRow, *, include_content: bool = False) -> dict:
         "format": row.format,
         "source_type": row.source_type,
         "source_id": row.source_id,
+        "batch_id": row.batch_id,
         "excerpt": _excerpt(content),
         "characters": len(content),
         "lines": content.count("\n") + 1 if content else 1,
@@ -61,6 +62,7 @@ class DocRepository:
         self,
         *,
         q: str | None = None,
+        batch_id: str | None = None,
         limit: int = 200,
         offset: int = 0,
         user_id: UserScope = ANY_USER,
@@ -71,6 +73,8 @@ class DocRepository:
             term = q.strip()
             if term:
                 stmt = stmt.where(DocRow.title.contains(term) | DocRow.content.contains(term))
+        if batch_id:
+            stmt = stmt.where(DocRow.batch_id == batch_id)
         stmt = stmt.offset(max(0, offset)).limit(max(1, min(limit, 500)))
         return list(self.session.scalars(stmt))
 
@@ -87,6 +91,7 @@ class DocRepository:
         format: str = "markdown",
         source_type: str = "blank",
         source_id: str | None = None,
+        batch_id: str | None = None,
         user_id: str | None = None,
     ) -> DocRow:
         # 保证“最新创建”严格晚于当前作用域内的最后更新时间。系统时钟回拨或同一
@@ -112,11 +117,32 @@ class DocRepository:
             source_type=source_type,
             source_id=source_id,
             created_at=timestamp,
+            batch_id=batch_id,
             updated_at=timestamp,
         )
         self.session.add(row)
         self.session.flush()
         return row
+
+    def find_conversion(
+        self,
+        *,
+        source_id: str,
+        format: str,
+        batch_id: str,
+        user_id: UserScope = ANY_USER,
+    ) -> DocRow | None:
+        """查找批处理转换产物：同一 (来源文档, 目标格式, 批次) 只生成一次。"""
+
+        stmt = select(DocRow).where(
+            DocRow.source_type == "conversion",
+            DocRow.source_id == source_id,
+            DocRow.format == format,
+            DocRow.batch_id == batch_id,
+        )
+        stmt = _apply_scope(stmt, DocRow.user_id, user_id)
+        return self.session.scalars(stmt).first()
+
 
     def update(
         self, doc_id: str, *, user_id: UserScope = ANY_USER, **fields
@@ -148,9 +174,7 @@ class DocRepository:
             "documents": len(rows),
             "characters": sum(len(row.content or "") for row in rows),
             "updated_today": sum(
-                1
-                for row in rows
-                if row.updated_at and row.updated_at.date() == today
+                bool(row.updated_at and row.updated_at.date() == today) for row in rows
             ),
             "sources": sum(1 for row in rows if row.source_type != "blank"),
         }

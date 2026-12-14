@@ -25,11 +25,17 @@ MEDIA_TASK_EXTRACT_AUDIO = "media.extract_audio"
 MEDIA_TASK_TRANSCODE = "media.transcode"
 MEDIA_TASK_TRIM = "media.trim"
 MEDIA_TASK_TRANSCRIBE = "media.transcribe"
+MEDIA_TASK_ROTATE = "media.rotate"
+MEDIA_TASK_GRAYSCALE = "media.grayscale"
+MEDIA_TASK_RESIZE = "media.resize"
 MEDIA_TASK_TYPES = (
     MEDIA_TASK_EXTRACT_AUDIO,
     MEDIA_TASK_TRANSCODE,
     MEDIA_TASK_TRIM,
     MEDIA_TASK_TRANSCRIBE,
+    MEDIA_TASK_ROTATE,
+    MEDIA_TASK_GRAYSCALE,
+    MEDIA_TASK_RESIZE,
 )
 DEFAULT_MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 
@@ -250,10 +256,17 @@ def _convert_media(
     include_audio: bool,
     start_ms: int = 0,
     end_ms: int | None = None,
+    output_format: str | None = None,
+    video_codec: str = "libx264",
+    audio_codec: str = "aac",
     progress: Callable[[int], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> None:
-    """用 PyAV 重编码为目标格式；音频输出 MP3，视频输出 H.264/AAC MP4。"""
+    """用 PyAV 重编码为目标格式；默认视频 H.264/AAC MP4，音频 MP3。
+
+    阶段 D 扩展：``output_format`` 可指定 webm（VP9/Opus）、flac、opus、wav 等；
+    配合 ``video_codec`` / ``audio_codec`` 选择编码器。
+    """
 
     if not include_video and not include_audio:
         raise MediaValidationError("没有可转换的媒体流")
@@ -278,8 +291,12 @@ def _convert_media(
         if end <= start:
             raise MediaValidationError("裁剪结束时间必须晚于开始时间")
 
-        output_format = "mp4" if include_video else "mp3"
-        options = {"movflags": "+faststart"} if include_video else None
+        output_format = str(output_format or ("mp4" if include_video else "mp3")).lower()
+        if output_format not in {"mp4", "webm", "mp3", "flac", "opus", "wav", "m4a"}:
+            raise MediaValidationError(f"不支持的目标格式: {output_format}")
+        options = {"movflags": "+faststart"} if output_format == "mp4" else None
+        if not include_video and output_format in {"mp4", "webm"}:
+            output_format = "mp3"
         output_video_rate = (
             Fraction(video_stream.average_rate or 25)
             if include_video and video_stream is not None
@@ -290,7 +307,8 @@ def _convert_media(
             audio_out = None
             if include_video and video_stream is not None:
                 rate = video_stream.average_rate or 25
-                video_out = output.add_stream("libx264", rate=rate)
+                chosen_video = "libvpx-vp9" if output_format == "webm" else video_codec
+                video_out = output.add_stream(chosen_video, rate=rate)
                 source_width = int(getattr(video_stream.codec_context, "width", 0) or 0)
                 source_height = int(getattr(video_stream.codec_context, "height", 0) or 0)
                 if source_width <= 0 or source_height <= 0:
@@ -305,9 +323,17 @@ def _convert_media(
                 rate = int(
                     getattr(audio_stream.codec_context, "sample_rate", None) or 44100
                 )
-                audio_out = output.add_stream(
-                    "libmp3lame" if not include_video else "aac", rate=rate
-                )
+                if output_format == "webm":
+                    chosen_audio = "libopus"
+                elif output_format in {"flac", "wav"}:
+                    chosen_audio = "flac" if output_format == "flac" else "pcm_s16le"
+                elif output_format in {"mp3", "opus"}:
+                    chosen_audio = "libmp3lame" if output_format == "mp3" else "libopus"
+                elif include_video:
+                    chosen_audio = audio_codec
+                else:
+                    chosen_audio = "libmp3lame"
+                audio_out = output.add_stream(chosen_audio, rate=rate)
 
             video_pts = 0
             audio_pts = 0
@@ -400,8 +426,12 @@ class MediaJobService:
                 if not source.exists():
                     raise MediaValidationError("媒体原文件已丢失")
 
+            target_format = str(context.payload.get("format") or "").lower()
             output_spec = self._output_spec(
-                context.task_type, media_type, bool(media_audio_codec)
+                context.task_type,
+                media_type,
+                bool(media_audio_codec),
+                target_format=target_format,
             )
             output_name = f"{artifact_id}{output_spec.extension}"
             destination = self.storage.artifact_path(context.user_id, media_id, output_name)
@@ -423,6 +453,34 @@ class MediaJobService:
                     "language": "zh",
                     "duration_ms": duration_ms,
                 }
+            elif context.task_type in {MEDIA_TASK_ROTATE, MEDIA_TASK_GRAYSCALE, MEDIA_TASK_RESIZE}:
+                if media_type != "image":
+                    raise MediaValidationError("图片滤镜仅支持图片素材")
+                from PIL import Image, ImageOps
+
+                with Image.open(source) as image:
+                    image.load()
+                    if context.task_type == MEDIA_TASK_ROTATE:
+                        degrees = self._int_payload(context.payload, "degrees", 90) % 360
+                        if degrees not in (0, 90, 180, 270):
+                            raise MediaValidationError("旋转角度仅支持 0/90/180/270")
+                        output_image = image.rotate(-degrees, expand=True)
+                    elif context.task_type == MEDIA_TASK_GRAYSCALE:
+                        output_image = ImageOps.grayscale(image).convert("RGB")
+                    else:
+                        width = self._int_payload(context.payload, "width", 0)
+                        height = self._int_payload(context.payload, "height", 0)
+                        if width <= 0 or height <= 0:
+                            raise MediaValidationError("缩放需要 width 与 height 都大于 0")
+                        output_image = image.resize((width, height), Image.Resampling.LANCZOS)
+                if context.is_cancelled():
+                    raise GenerationCancelledError("图片处理已取消")
+                context.report(80)
+                output_image.save(partial, format="PNG" if output_spec.extension == ".png" else "JPEG")
+                metadata = {
+                    "source_width": media.width,
+                    "source_height": media.height,
+                }
             else:
                 include_video = context.task_type != MEDIA_TASK_EXTRACT_AUDIO
                 include_audio = bool(media_audio_codec)
@@ -432,6 +490,17 @@ class MediaJobService:
                     start_ms, end_ms = 0, None
                 if duration_ms and end_ms is not None and end_ms > duration_ms + 1000:
                     raise MediaValidationError("裁剪结束时间超出媒体时长")
+                target_format = str(context.payload.get("format") or "").lower()
+                if target_format and target_format not in {"mp4", "webm"}:
+                    raise MediaValidationError("视频转码目标格式仅支持 mp4 / webm")
+                if target_format == "webm":
+                    output_format = "webm"
+                    video_codec = "libvpx-vp9"
+                    audio_codec = "libopus"
+                else:
+                    output_format = "mp4"
+                    video_codec = "libx264"
+                    audio_codec = "aac"
                 _convert_media(
                     source,
                     partial,
@@ -439,6 +508,9 @@ class MediaJobService:
                     include_audio=include_audio,
                     start_ms=start_ms,
                     end_ms=end_ms,
+                    output_format=output_format,
+                    video_codec=video_codec,
+                    audio_codec=audio_codec,
                     progress=context.report,
                     cancelled=context.is_cancelled,
                 )
@@ -446,6 +518,7 @@ class MediaJobService:
                     "source_duration_ms": duration_ms,
                     "start_ms": start_ms,
                     "end_ms": end_ms,
+                    "format": output_format,
                 }
             if context.is_cancelled():
                 raise GenerationCancelledError("媒体处理已取消")
@@ -474,9 +547,15 @@ class MediaJobService:
             return {"artifact": artifact}
         except Exception as exc:
             if partial is not None:
-                partial.unlink(missing_ok=True)
+                try:
+                    partial.unlink(missing_ok=True)
+                except PermissionError:
+                    pass
             if destination is not None:
-                destination.unlink(missing_ok=True)
+                try:
+                    destination.unlink(missing_ok=True)
+                except PermissionError:
+                    pass
             message = "处理已取消" if isinstance(exc, GenerationCancelledError) else str(exc)
             with self.database.session_scope() as session:
                 MediaRepository(session).update(
@@ -488,7 +567,11 @@ class MediaJobService:
             raise
 
     def _output_spec(
-        self, task_type: str, media_type: str, has_audio: bool
+        self,
+        task_type: str,
+        media_type: str,
+        has_audio: bool,
+        target_format: str = "",
     ) -> OutputSpec:
         if task_type == MEDIA_TASK_EXTRACT_AUDIO:
             if media_type == "image" or not has_audio:
@@ -496,7 +579,11 @@ class MediaJobService:
             return OutputSpec("audio", ".mp3", "audio/mpeg")
         if task_type == MEDIA_TASK_TRANSCODE:
             if media_type != "video":
-                raise MediaValidationError("转码 MP4 仅支持视频素材")
+                raise MediaValidationError("转码仅支持视频素材")
+            if target_format == "webm":
+                return OutputSpec("video", ".webm", "video/webm")
+            if target_format:
+                raise MediaValidationError("视频转码目标格式仅支持 mp4 / webm")
             return OutputSpec("video", ".mp4", "video/mp4")
         if task_type == MEDIA_TASK_TRIM:
             if media_type == "image":
@@ -508,6 +595,18 @@ class MediaJobService:
             if media_type == "image" or not has_audio:
                 raise MediaValidationError("媒体没有可用于字幕的音轨")
             return OutputSpec("subtitle", ".srt", "application/x-subrip")
+        if task_type == MEDIA_TASK_ROTATE:
+            if media_type != "image":
+                raise MediaValidationError("旋转仅支持图片素材")
+            return OutputSpec("image", ".png", "image/png")
+        if task_type == MEDIA_TASK_GRAYSCALE:
+            if media_type != "image":
+                raise MediaValidationError("灰度滤镜仅支持图片素材")
+            return OutputSpec("image", ".png", "image/png")
+        if task_type == MEDIA_TASK_RESIZE:
+            if media_type != "image":
+                raise MediaValidationError("缩放仅支持图片素材")
+            return OutputSpec("image", ".png", "image/png")
         raise MediaValidationError(f"未知媒体任务: {task_type}")
 
     def _display_name(self, title: str, task_type: str, extension: str) -> str:
@@ -517,6 +616,9 @@ class MediaJobService:
             MEDIA_TASK_TRANSCODE: "转码",
             MEDIA_TASK_TRIM: "裁剪",
             MEDIA_TASK_TRANSCRIBE: "字幕",
+            MEDIA_TASK_ROTATE: "旋转",
+            MEDIA_TASK_GRAYSCALE: "灰度",
+            MEDIA_TASK_RESIZE: "缩放",
         }
         return f"{stem}-{suffixes.get(task_type, '产物')}{extension}"
 

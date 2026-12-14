@@ -254,6 +254,6 @@ class MediaRepository:
             "duration_ms": sum(int(row.duration_ms or 0) for row in rows),
             "artifacts": artifact_count,
             "added_today": sum(
-                1 for row in rows if row.created_at and row.created_at.date() == today
+                bool(row.created_at and row.created_at.date() == today) for row in rows
             ),
         }

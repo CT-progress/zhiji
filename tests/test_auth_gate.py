@@ -118,6 +118,7 @@ def test_expired_session_rejected(tmp_path: Path) -> None:
     expired = SessionManager("test-secret", ttl_seconds=60).issue(
         user_id, now=time.time() - 120
     )
+    client.cookies.clear()
     client.cookies.set(SESSION_COOKIE_NAME, expired)
     assert client.get(PROTECTED).status_code == 401
 

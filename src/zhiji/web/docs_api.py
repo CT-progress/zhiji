@@ -10,22 +10,29 @@ import threading
 from collections.abc import Callable
 from typing import Any, Literal
 from urllib.parse import quote
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 
 from zhiji.config import ConfigManager
+from zhiji.convert import markdown_to_html, markdown_to_text
+from zhiji.errors import GenerationCancelledError
 from zhiji.llm.client import LLMClient
-from zhiji.storage import Database
+from zhiji.storage import Database, TaskRepository
 from zhiji.storage.doc_repository import DocRepository, doc_to_dict
 from zhiji.storage.knowledge_repository import KnowledgeRepository
 from zhiji.storage.note_repository import NoteRepository
+from zhiji.storage.scope import ANY_USER, UserScope
+from zhiji.storage.tables import TaskRow
+from zhiji.tasks import TaskContext, TaskWorker
+from zhiji.web.sse import QUEUE_EMPTY, _queue_get, _sse
 
 DocAction = Literal["summarize", "ask", "continue", "polish"]
-DocFormat = Literal["markdown", "text"]
+DocFormat = Literal["markdown", "text", "html"]
 SourceType = Literal["blank", "note", "knowledge"]
-_QUEUE_EMPTY = object()
 
 
 class DocCreate(BaseModel):
@@ -50,15 +57,14 @@ class AssistRequest(BaseModel):
     model_name: str | None = Field(default=None, max_length=120)
 
 
-def _sse(payload: dict) -> str:
-    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+class DocConvertRequest(BaseModel):
+    target_format: Literal["html", "text"] = "html"
 
 
-def _queue_get(target: queue.Queue, timeout: float):
-    try:
-        return target.get(timeout=timeout)
-    except queue.Empty:
-        return _QUEUE_EMPTY
+class DocBatchRequest(BaseModel):
+    doc_ids: list[str] = Field(default_factory=list)
+    action: Literal["convert"] = "convert"
+    target_format: Literal["html", "text"] = "html"
 
 
 def _clean_title(value: str) -> str:
@@ -122,6 +128,7 @@ def create_docs_router(
     *,
     config: ConfigManager,
     resolve_model: Callable[[ConfigManager, str | None], Any],
+    resolve_worker: Callable[[], TaskWorker],
 ) -> APIRouter:
     """构建工作区④的文档助手路由。"""
 
@@ -217,7 +224,11 @@ def create_docs_router(
             return {"ok": True}
 
     @router.get("/api/docs/{doc_id}/export")
-    def export_doc(doc_id: str, request: Request) -> Response:
+    def export_doc(
+        doc_id: str,
+        request: Request,
+        target_format: Literal["markdown", "text", "html"] | None = None,
+    ) -> Response:
         scope = scope_user(request)
         with database.session_scope() as session:
             row = DocRepository(session).get(doc_id, user_id=scope)
@@ -225,10 +236,17 @@ def create_docs_router(
                 raise HTTPException(status_code=404, detail="文档不存在")
             title = row.title or "文档"
             content = row.content or ""
-            doc_format = row.format
+            doc_format = target_format or row.format
+            if doc_format == "html":
+                content = markdown_to_html(content)
         safe = re.sub(r'[\\/:*?"<>|\s]+', "-", title).strip(".-") or "document"
-        filename = safe + (".md" if doc_format == "markdown" else ".txt")
-        media_type = "text/markdown" if doc_format == "markdown" else "text/plain"
+        suffix = {".markdown": ".md", "markdown": ".md", "text": ".txt", "html": ".html"}.get(doc_format, ".md")
+        filename = safe + suffix
+        media_type = {
+            "markdown": "text/markdown",
+            "text": "text/plain",
+            "html": "text/html",
+        }.get(doc_format, "text/plain")
         disposition = (
             'attachment; filename="document.md"; '
             f"filename*=UTF-8''{quote(filename)}"
@@ -293,7 +311,7 @@ def create_docs_router(
                         cancelled.set()
                         break
                     item = await loop.run_in_executor(None, _queue_get, events, 0.5)
-                    if item is _QUEUE_EMPTY:
+                    if item is QUEUE_EMPTY:
                         continue
                     if item is None:
                         break
@@ -306,5 +324,230 @@ def create_docs_router(
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    # ---- 批处理与异步转换（阶段 D） -------------------------------------
+    DOC_CONVERT_TASK_TYPE = "doc.convert"
+
+    def _task_public(row: TaskRow) -> dict:
+        def _iso(value) -> str | None:
+            return value.isoformat() if value is not None else None
+
+        try:
+            result = json.loads(row.result_json) if row.result_json else None
+        except json.JSONDecodeError:
+            result = None
+        return {
+            "id": row.id,
+            "type": row.type,
+            "status": row.status,
+            "priority": row.priority,
+            "progress": row.progress,
+            "payload": json.loads(row.payload_json or "{}"),
+            "result": result,
+            "error": row.error,
+            "created_at": _iso(row.created_at),
+            "updated_at": _iso(row.updated_at),
+            "started_at": _iso(row.started_at),
+            "finished_at": _iso(row.finished_at),
+            "parent_id": row.parent_id,
+        }
+
+    def _batch_tasks(session, batch_id: str, *, user_id: UserScope) -> list[TaskRow]:
+        stmt = (
+            select(TaskRow)
+            .where(TaskRow.parent_id == batch_id)
+            .order_by(TaskRow.created_at, TaskRow.id)
+        )
+        if user_id is None:
+            stmt = stmt.where(TaskRow.user_id.is_(None))
+        elif user_id is not ANY_USER:
+            stmt = stmt.where(TaskRow.user_id == user_id)
+        return list(session.scalars(stmt))
+
+    def _batch_summary(tasks: list[TaskRow]) -> dict:
+        summary = {
+            "total": len(tasks),
+            "pending": 0,
+            "running": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "cancelled": 0,
+        }
+        for task in tasks:
+            status = task.status
+            if status in summary:
+                summary[status] += 1
+        done = summary["succeeded"] + summary["failed"] + summary["cancelled"]
+        summary["progress"] = round(done * 100 / summary["total"]) if summary["total"] else 0
+        return summary
+
+    def _install_handlers(active: TaskWorker) -> None:
+        """把文档转换处理器注册进 worker（幂等，setdefault 不覆盖）。"""
+
+        def convert_handler(context: TaskContext) -> dict[str, Any]:
+            payload = context.payload
+            doc_id = str(payload.get("doc_id") or "")
+            target_format = str(payload.get("target_format") or "html")
+            batch_id = str(payload.get("batch_id") or "")
+            if not doc_id or target_format not in {"html", "text"}:
+                raise ValueError("文档转换任务参数不完整")
+            context.report(5)
+            with database.session_scope() as session:
+                source = DocRepository(session).get(doc_id, user_id=context.user_id)
+                if source is None:
+                    raise ValueError("文档不存在或无权访问")
+                title = source.title or "文档"
+                content = source.content or ""
+            if context.is_cancelled():
+                raise GenerationCancelledError("文档转换已取消")
+            context.report(30)
+            if target_format == "html":
+                converted = markdown_to_html(content)
+            else:
+                converted = markdown_to_text(content)
+            if context.is_cancelled():
+                raise GenerationCancelledError("文档转换已取消")
+            context.report(70)
+            with database.session_scope() as session:
+                repo = DocRepository(session)
+                existing = repo.find_conversion(
+                    source_id=doc_id,
+                    format=target_format,
+                    batch_id=batch_id,
+                    user_id=context.user_id,
+                )
+                if existing is not None:
+                    return {
+                        "document": doc_to_dict(existing, include_content=True),
+                        "reused": True,
+                    }
+                row = repo.create(
+                    title=f"{title}（{target_format}）",
+                    content=converted,
+                    format=target_format,
+                    source_type="conversion",
+                    source_id=doc_id,
+                    batch_id=batch_id or None,
+                    user_id=context.user_id,
+                )
+                document = doc_to_dict(row, include_content=True)
+            context.report(100)
+            context.emit(
+                {
+                    "stage": "done",
+                    "document_id": document["id"],
+                    "format": target_format,
+                    "message": "转换完成",
+                }
+            )
+            return {"document": document}
+
+        active.handlers.setdefault(DOC_CONVERT_TASK_TYPE, convert_handler)
+
+    def _get_worker() -> TaskWorker:
+        active = resolve_worker()
+        _install_handlers(active)
+        return active
+
+    @router.post("/api/docs/{doc_id}/convert")
+    def convert_doc(
+        doc_id: str, payload: DocConvertRequest, request: Request
+    ) -> dict:
+        scope = scope_user(request)
+        with database.session_scope() as session:
+            row = DocRepository(session).get(doc_id, user_id=scope)
+            if row is None:
+                raise HTTPException(status_code=404, detail="文档不存在")
+        worker = _get_worker()
+        batch_id = str(uuid4())
+        task_id = worker.submit(
+            task_type=DOC_CONVERT_TASK_TYPE,
+            payload={"doc_id": doc_id, "target_format": payload.target_format, "batch_id": batch_id},
+            user_id=scope,
+            parent_id=batch_id,
+        )
+        with database.session_scope() as session:
+            task = TaskRepository(session).get(task_id, user_id=scope)
+            return {"batch_id": batch_id, "task": _task_public(task)}
+
+    @router.post("/api/docs/batch")
+    def batch_convert(payload: DocBatchRequest, request: Request) -> dict:
+        scope = scope_user(request)
+        doc_ids = [str(item).strip() for item in payload.doc_ids if str(item).strip()]
+        if not doc_ids:
+            raise HTTPException(status_code=400, detail="请至少选择一篇文档")
+        with database.session_scope() as session:
+            repo = DocRepository(session)
+            for doc_id in doc_ids:
+                if repo.get(doc_id, user_id=scope) is None:
+                    raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
+        worker = _get_worker()
+        batch_id = str(uuid4())
+        task_ids: list[str] = []
+        for doc_id in doc_ids:
+            task_id = worker.submit(
+                task_type=DOC_CONVERT_TASK_TYPE,
+                payload={
+                    "doc_id": doc_id,
+                    "target_format": payload.target_format,
+                    "batch_id": batch_id,
+                },
+                user_id=scope,
+                parent_id=batch_id,
+            )
+            task_ids.append(task_id)
+        with database.session_scope() as session:
+            tasks = [TaskRepository(session).get(tid, user_id=scope) for tid in task_ids]
+            return {
+                "batch_id": batch_id,
+                "tasks": [_task_public(task) for task in tasks if task is not None],
+                "summary": _batch_summary([task for task in tasks if task is not None]),
+            }
+
+    @router.get("/api/docs/batches/{batch_id}")
+    def batch_status(batch_id: str, request: Request) -> dict:
+        scope = scope_user(request)
+        with database.session_scope() as session:
+            tasks = _batch_tasks(session, batch_id, user_id=scope)
+            if not tasks:
+                raise HTTPException(status_code=404, detail="批处理不存在")
+            return {
+                "batch_id": batch_id,
+                "tasks": [_task_public(task) for task in tasks],
+                "summary": _batch_summary(tasks),
+            }
+
+    @router.post("/api/docs/batches/{batch_id}/run")
+    def batch_retry(batch_id: str, request: Request) -> dict:
+        scope = scope_user(request)
+        worker = _get_worker()
+        with database.session_scope() as session:
+            tasks = _batch_tasks(session, batch_id, user_id=scope)
+            if not tasks:
+                raise HTTPException(status_code=404, detail="批处理不存在")
+            retried: list[str] = []
+            for task in tasks:
+                if task.status in {"failed", "cancelled"}:
+                    TaskRepository(session).requeue(task.id, reason="batch_retry")
+                    retried.append(task.id)
+        if retried:
+            worker.wake()
+        return {"batch_id": batch_id, "retried": retried, "count": len(retried)}
+
+    @router.delete("/api/docs/batches/{batch_id}/artifacts")
+    def batch_delete_artifacts(batch_id: str, request: Request) -> dict:
+        scope = scope_user(request)
+        deleted: list[str] = []
+        with database.session_scope() as session:
+            repo = DocRepository(session)
+            rows = repo.list(batch_id=batch_id, user_id=scope)
+            for row in rows:
+                if (
+                    row.source_type == "conversion"
+                    and row.batch_id == batch_id
+                    and repo.delete(row.id, user_id=scope)
+                ):
+                    deleted.append(row.id)
+        return {"batch_id": batch_id, "deleted": deleted, "count": len(deleted)}
 
     return router

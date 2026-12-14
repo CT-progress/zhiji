@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from zhiji.config import ConfigManager
 from zhiji.llm.client import LLMClient
 from zhiji.models import LLMModelConfig
+from zhiji.storage.knowledge_repository import KnowledgeRepository
 from zhiji.web.app import create_app
 
 PASSWORD = "password123"
@@ -491,8 +492,9 @@ def test_ask_stream_uses_retrieval_sources_and_never_calls_network(
         for line in response.text.splitlines()
         if line.startswith("data: ")
     ]
-    assert events[0]["meta"]["model"] == "测试模型"
-    source = events[0]["meta"]["sources"][0]
+    meta = next(event["meta"] for event in events if "meta" in event)
+    assert meta["model"] == "测试模型"
+    source = meta["sources"][0]
     assert source["document"]["id"] == document["id"]
     assert source["library"]["id"] == library["id"]
     assert any(event.get("delta") for event in events)
@@ -503,9 +505,19 @@ def test_ask_stream_uses_retrieval_sources_and_never_calls_network(
     assert "发布计划" in messages[0]["content"]
     assert "阶段 C 将在完成知识库后进入文档助手" in messages[0]["content"]
 
+    monkeypatch.setattr(KnowledgeRepository, "search", lambda self, *args, **kwargs: [])
     no_sources = client.post(
         "/api/knowledge/ask/stream",
         headers=headers,
         json={"question": "完全无关的火星火山资料", "library_id": library["id"]},
     )
-    assert no_sources.status_code == 404
+    assert no_sources.status_code == 200
+    no_source_events = [
+        json.loads(line.removeprefix("data: "))
+        for line in no_sources.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert any(
+        event.get("error", {}).get("message") == "没有检索到可引用的资料"
+        for event in no_source_events
+    )
