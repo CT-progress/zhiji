@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from zhiji.config import ConfigManager
 from zhiji.llm.client import LLMClient
 from zhiji.models import LLMModelConfig
+from zhiji.storage.knowledge_repository import KnowledgeRepository
 from zhiji.web.app import create_app
 
 PASSWORD = "password123"
@@ -504,6 +505,7 @@ def test_ask_stream_uses_retrieval_sources_and_never_calls_network(
     assert "发布计划" in messages[0]["content"]
     assert "阶段 C 将在完成知识库后进入文档助手" in messages[0]["content"]
 
+    monkeypatch.setattr(KnowledgeRepository, "search", lambda self, *args, **kwargs: [])
     no_sources = client.post(
         "/api/knowledge/ask/stream",
         headers=headers,
