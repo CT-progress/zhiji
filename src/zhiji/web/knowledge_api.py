@@ -990,6 +990,11 @@ def create_knowledge_router(
         question = payload.question.strip()
         if not question:
             raise HTTPException(status_code=400, detail="问题不能为空")
+        if payload.library_id:
+            with database.session_scope() as session:
+                repo = KnowledgeRepository(session)
+                if repo.get_library(payload.library_id, user_id=scope) is None:
+                    raise HTTPException(status_code=404, detail="所选资料库不存在")
 
         async def event_source():
             events: queue.Queue = queue.Queue()
@@ -1012,12 +1017,6 @@ def create_knowledge_router(
 
                     with database.session_scope() as session:
                         repo = KnowledgeRepository(session)
-                        if payload.library_id and repo.get_library(
-                            payload.library_id, user_id=scope
-                        ) is None:
-                            events.put({"error": {"message": "所选资料库不存在"}})
-                            return
-
                         if payload.analyze_intent:
                             intent = {"status": "fallback"}
                             try:
