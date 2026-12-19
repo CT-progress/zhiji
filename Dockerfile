@@ -39,11 +39,14 @@ COPY src ./src
 ARG ZHIJI_WITH_ASR=0
 # 可选：把 PostgreSQL 驱动 psycopg 装进镜像，供 docker-compose 的 postgres 档使用。
 ARG ZHIJI_WITH_POSTGRES=0
+# 可选：安装本地语义向量模型运行依赖；模型权重单独保存在 HF_HOME 持久卷。
+ARG ZHIJI_WITH_EMBEDDING=0
 RUN python -m venv /opt/venv \
  && /opt/venv/bin/python -m pip install --upgrade pip setuptools wheel \
  && extras='' \
  && if [ "${ZHIJI_WITH_ASR}" = "1" ]; then extras="${extras:+$extras,}asr"; fi \
  && if [ "${ZHIJI_WITH_POSTGRES}" = "1" ]; then extras="${extras:+$extras,}postgres"; fi \
+ && if [ "${ZHIJI_WITH_EMBEDDING}" = "1" ]; then extras="${extras:+$extras,}embedding"; fi \
  && if [ -n "${extras}" ]; then target=".[${extras}]"; else target='.'; fi \
  && /opt/venv/bin/python -m pip install -e "${target}"
 

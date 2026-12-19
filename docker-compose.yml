@@ -24,6 +24,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        ZHIJI_WITH_EMBEDDING: "${ZHIJI_WITH_EMBEDDING:-0}"
     image: zhiji:local
     restart: unless-stopped
 
@@ -40,6 +42,8 @@ services:
       ZHIJI_SESSION_TTL: "${ZHIJI_SESSION_TTL:-}"
       ZHIJI_BCRYPT_ROUNDS: "${ZHIJI_BCRYPT_ROUNDS:-}"
       ZHIJI_DATABASE_URL: "${ZHIJI_DATABASE_URL:-}"
+      ZHIJI_EMBEDDING_MODEL: "${ZHIJI_EMBEDDING_MODEL:-}"
+      ZHIJI_EMBEDDING_DEVICE: "${ZHIJI_EMBEDDING_DEVICE:-}"
 
     ports:
       # 默认只绑本机回环，访问 http://127.0.0.1:8000 。
@@ -51,6 +55,8 @@ services:
       - zhiji-config:/app/config
       - zhiji-output:/app/output
       - zhiji-tmp:/app/.tmp
+      # 向量模型权重缓存；InstaBox 部署可在覆盖文件中映射到 /data/zhiji/models。
+      - zhiji-model-cache:/app/.cache/huggingface
       # 想让笔记直接写进 Obsidian vault？取消下一行注释（路径换成你的 vault），
       # 再到 Web「设置 → 保存路径」里填 /vault（详见 docs/DEPLOY.md）。
       # - D:/Vault/Zhiji:/vault
@@ -90,3 +96,4 @@ volumes:
   zhiji-output:
   zhiji-tmp:
   zhiji-pgdata:
+  zhiji-model-cache:

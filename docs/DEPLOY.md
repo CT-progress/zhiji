@@ -169,6 +169,10 @@ docker compose run --rm zhiji python -m zhiji.migrate
 
 ---
 
+### 可选：启用本地语义向量模型
+
+默认镜像不安装 Sentence Transformers。要在 Docker 部署中使用 Qwen 向量检索，在 `.env` 中设置 `ZHIJI_WITH_EMBEDDING=1`，然后重建镜像。模型权重单独下载到 Hugging Face 缓存卷，不包含在镜像内；InstaBox 应将该缓存卷映射到 `/data/zhiji/models`，避免容器重建后重新下载。详细步骤见[知识库混合检索运行说明](KNOWLEDGE_HYBRID_RETRIEVAL_RUNBOOK.md)。
+
 ## 7. 备份与恢复
 
 所有状态在四个具名卷里：`zhiji-data`（数据库 + 主密钥）、`zhiji-config`、

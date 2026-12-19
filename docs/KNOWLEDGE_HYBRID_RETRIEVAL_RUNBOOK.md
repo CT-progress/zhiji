@@ -17,6 +17,26 @@ hf download Qwen/Qwen3-Embedding-4B --revision 5cf2132
 
 模型缺失或加载失败时，系统给出日志原因并继续使用 BM25；新资料仍可入库，不会把其它模型空间的向量误当作 Qwen 向量。
 
+## Docker 部署
+
+Docker 镜像默认不安装可选的语义向量依赖。要启用它，在 `.env` 中设置：
+
+```env
+ZHIJI_WITH_EMBEDDING=1
+ZHIJI_EMBEDDING_DEVICE=cpu
+```
+
+Compose 会将依赖安装进镜像，并将 Hugging Face 缓存放在 `/app/.cache/huggingface` 的独立卷中。InstaBox 部署建议在 `docker-compose.instabox.yml` 的 `zhiji.volumes` 下增加持久映射 `- /data/zhiji/models:/app/.cache/huggingface`，并确保目录归 UID 10001 所有。
+
+重建镜像后，先在应用容器中显式下载固定版本模型：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.instabox.yml run --rm zhiji \
+  python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='Qwen/Qwen3-Embedding-4B', revision='5cf2132')"
+```
+
+模型权重保存在持久缓存目录，不打进镜像；这样更新应用镜像时不必重新下载权重。下载完成后启动服务，再到知识库「检索」区域点击「构建索引」。模型文件较大，CPU 推理也会较慢；请先确认服务器有足够磁盘空间。
+
 ## 构建向量索引
 
 在“检索”区域点击“构建索引”，选择尚未完成向量索引的资料后启动任务。任务逐资料排队，页面底部的任务面板展示当前构建项、排队项和切片进度；关闭进度弹窗不会取消任务，前端每 10 秒刷新状态。任务按批次暂存向量，全部完成后才写入正式切片索引；失败的暂存数据保留，可通过任务重试接口续建。服务重启后，排队中的任务会重新入队；运行中断的任务可从页面重试。
